@@ -5977,7 +5977,11 @@ function presenceTimestampValue(value){
 }
 function presenceComparableValue(value, kind='exact'){
   if(kind === 'timestamp') return presenceTimestampValue(value);
-  if(kind === 'number') return Number(value || 0);
+  if(kind === 'number'){
+    if(typeof value === 'number') return Number.isFinite(value) ? value : presenceStableValue(value);
+    if(typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) return Number(value);
+    return presenceStableValue(value);
+  }
   if(kind === 'status') return presenceNormalizedStatus(value);
   if(kind === 'string') return String(value ?? '').trim();
   return presenceStableValue(value);
@@ -6015,43 +6019,24 @@ const PRESENCE_ENTRY_PROPERTY_PROOF = Object.freeze({
 function presencePropertiesPreserved(legacy={}, cloud={}, proof={}){
   return Object.entries(proof).every(([key, rule]) => presencePropertyPreserved(legacy, cloud, key, rule.targets || [key], rule.kind));
 }
+function presenceProofFingerprint(value={}, proof={}, extraKeys=[]){
+  const kinds = new Map();
+  Object.entries(proof).forEach(([key, rule]) => {
+    [key, ...(rule.targets || [key])].forEach(target => {
+      if(!kinds.has(target)) kinds.set(target, rule.kind || 'exact');
+    });
+  });
+  extraKeys.forEach(key => { if(!kinds.has(key)) kinds.set(key, 'string'); });
+  return Object.fromEntries([...kinds].sort(([a], [b]) => a.localeCompare(b)).map(([key, kind]) => [key, {
+    present:presenceOwn(value, key),
+    value:presenceOwn(value, key) ? presenceComparableValue(value[key], kind) : null
+  }]));
+}
 function presenceSessionFingerprint(session={}){
-  return JSON.stringify(presenceStableValue({
-    sessionId:String(session.sessionId || session.id || '').trim(),
-    date:String(session.date || '').trim(),
-    startTime:String(session.startTime || session.start || '').trim(),
-    endTime:String(session.endTime || session.end || '').trim(),
-    duration:Number(session.duration || 0),
-    type:String(session.type || 'Séance').trim(),
-    theme:String(session.theme || session.title || '').trim(),
-    categories:Array.isArray(session.categories) ? session.categories.map(String).sort() : (session.categories || session.category || session.categorie || ''),
-    team:String(session.team || '').trim(),
-    teamId:String(session.teamId || '').trim(),
-    teamIds:Array.isArray(session.teamIds) ? session.teamIds.map(String).sort() : [],
-    source:String(session.source || 'Présences').trim(),
-    comment:String(session.comment || session.comments || session.note || '').trim(),
-    metadata:session.metadata || session.meta || {},
-    procedure:presencePlainProcedure(session.procedure || session.sessionProcedure),
-    createdAt:presenceTimestampValue(session.createdAtIso || session.createdAt || ''),
-    updatedAt:presenceTimestampValue(session.updatedAtIso || session.updatedAt || '')
-  }));
+  return JSON.stringify(presenceStableValue(presenceProofFingerprint(session, PRESENCE_SESSION_PROPERTY_PROOF)));
 }
 function presenceAttendanceFingerprint(row={}){
-  return JSON.stringify(presenceStableValue({
-    sessionId:String(row.sessionId || '').trim(),
-    playerId:String(row.playerId || '').trim(),
-    status:presenceNormalizedStatus(row.status || row.code),
-    minutes:Number(row.minutes ?? row.duration ?? 0) || 0,
-    comment:String(row.comment || row.note || '').trim(),
-    playerName:String(row.playerName || row.joueuse || row.playerSnapshot?.displayName || '').trim(),
-    teamId:String(row.teamId || '').trim(),
-    teamIds:Array.isArray(row.teamIds) ? row.teamIds.map(String).sort() : [],
-    metadata:row.metadata || row.meta || {},
-    attendanceId:String(row.attendanceId || row.id || '').trim(),
-    playerSnapshot:presenceStableValue(row.playerSnapshot || {}),
-    createdAt:presenceTimestampValue(row.createdAtIso || row.createdAt || ''),
-    updatedAt:presenceTimestampValue(row.updatedAtIso || row.updatedAt || '')
-  }));
+  return JSON.stringify(presenceStableValue(presenceProofFingerprint(row, PRESENCE_ENTRY_PROPERTY_PROOF, ['sessionId'])));
 }
 function presenceDeletionFingerprint(row={}){
   return JSON.stringify(presenceStableValue({
@@ -6341,7 +6326,10 @@ async function reconcileLegacyCommonBaseItems(existingItems={}, attempt={}){
     try{
       const result = await reconciler(existingItems, attempt);
       decisions[key] = result;
-      if(result?.confirmed === true) removableLegacyKeys.add(key);
+      // Presence writes can still start after the last local proof and before the
+      // Firestore commit. Keep this legacy copy until that whole interval is
+      // coordinated without making user input wait on a remote transaction.
+      if(result?.confirmed === true && key !== 'presenceSeanceV3_6_Excel') removableLegacyKeys.add(key);
     }catch(error){
       decisions[key] = {confirmed:false, error, unresolved:error?.unresolved || []};
     }

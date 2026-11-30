@@ -102,6 +102,7 @@ function contextFor(options={}){
   assert.deepEqual([...Object.keys(sessionTargets), 'entries'].sort(), allowedKeys('LEGACY_PRESENCE_SESSION_KEYS'), 'Chaque propriété de séance autorisée doit avoir une preuve explicite.');
   assert.deepEqual(Object.keys(entryTargets).sort(), allowedKeys('LEGACY_PRESENCE_ENTRY_KEYS'), 'Chaque propriété de présence autorisée doit avoir une preuve explicite.');
   assert.ok(appSource.indexOf('await assertPresenceLocalReconciliationCurrent(presenceReconciliation.localProof);') > appSource.indexOf('await assertPresenceReconciliationCurrent(transaction, presenceReconciliation);'), 'La preuve locale doit être revalidée dans la transaction après la preuve serveur.');
+  assert.ok(appSource.includes("result?.confirmed === true && key !== 'presenceSeanceV3_6_Excel'"), 'La clé legacy Présences doit rester conservée tant que la fenêtre entre preuve locale et commit n’est pas coordonnée.');
   for(const [key, targets] of Object.entries(sessionTargets)){
     for(const mode of ['missing','divergent']){
       const options = {sessions:[cloudSession(richLegacy)], attendance:cloudAttendance(richLegacy)};
@@ -190,6 +191,25 @@ function contextFor(options={}){
     () => complete.assertPresenceReconciliationCurrent({get:async ref => ({id:ref.id, exists:() => true, data:() => ({...evidenceRows.get(`${ref.collection}/${ref.id}`), comment:'Concurrent'})})}, result),
     error => error.unresolved?.[0]?.reason === 'concurrent-change'
   );
+  for(const [label, collection, id, mutate] of [
+    ['alias de séance supprimé', 'sessions', legacy.sessionId, row => { delete row.title; }],
+    ['métadonnée de présence modifiée', 'attendance', 'attendance-rich', row => { row.meta = {concurrent:true}; }],
+    ['identifiant de présence modifié', 'attendance', 'attendance-rich', row => { row.attendanceId = 'attendance-concurrent'; }]
+  ]){
+    const richEvidenceRows = new Map([
+      [`sessions/${richLegacy.sessionId}`, cloudSession(richLegacy)],
+      ...cloudAttendance(richLegacy).map(row => [`attendance/${row.id}`, row])
+    ]);
+    const richResult = await contextFor({sessions:[cloudSession(richLegacy)], attendance:cloudAttendance(richLegacy)}).context
+      .reconcileLegacyPresence({presenceSeanceV3_6_Excel:legacyValue([richLegacy])}, {uid:'uid-a', scope:'all', token:'attempt-a'});
+    await assert.rejects(() => complete.assertPresenceReconciliationCurrent({get:async ref => {
+      const row = structuredClone(richEvidenceRows.get(`${ref.collection}/${ref.id}`));
+      if(ref.collection === collection && ref.id === id) mutate(row);
+      return {id:ref.id, exists:() => true, data:() => row};
+    }}, richResult), error => error.unresolved?.[0]?.reason === 'concurrent-change', label);
+  }
+  assert.equal(complete.presencePropertyPreserved({minutes:0}, {minutes:''}, 'minutes', ['minutes'], 'number'), false, 'Une chaîne vide ne doit pas être confondue avec la valeur métier 0.');
+  assert.equal(complete.presencePropertyPreserved({minutes:0}, {minutes:false}, 'minutes', ['minutes'], 'number'), false, 'Un booléen ne doit pas être confondu avec la valeur métier 0.');
 
   const mergeContext = vm.createContext({Set, FIRESTORE_MANAGED_LOCAL_KEYS:new Set(['presenceSeanceV3_6_Excel','coachStatsV13Rows']), CLOUD_SYNC_LOCAL_ONLY_KEYS:new Set()});
   vm.runInContext(mergedSource, mergeContext);
