@@ -402,6 +402,36 @@ async function main() {
       email: 'self-maintainer@example.test'
     }).firestore();
     const presenceBatchDb = environment.authenticatedContext('presenceBatchCoach').firestore();
+    process.stdout.write('Checking legacy archive atomicity and isolation\n');
+    const archiveDb = environment.authenticatedContext('archiveOwner').firestore();
+    const archiveCommonRef = doc(archiveDb, 'coachpulse_common_base', 'archiveOwner');
+    await assertSucceeds(setDoc(archiveCommonRef, {items:{coachStatsV13Rows:'historical', current:'kept'}}));
+    await assertFails(setDoc(archiveCommonRef, {items:{current:'kept'}}));
+    const archiveId = 'a'.repeat(64), sourceHash = 'b'.repeat(64);
+    const archiveManifestRef = doc(archiveDb, 'coachpulse_legacy_archives', 'archiveOwner', 'manifests', archiveId);
+    const archiveChunkRef = doc(archiveDb, 'coachpulse_legacy_archives', 'archiveOwner', 'manifests', archiveId, 'chunks', '000');
+    const archiveBatch = writeBatch(archiveDb);
+    archiveBatch.set(archiveManifestRef, {
+      archiveId, uid:'archiveOwner', key:'coachStatsV13Rows', formatVersion:1,
+      algorithm:'SHA-256', encoding:'tagged-json/base64', immutable:true,
+      sourceSha256:sourceHash, sourceByteLength:10, chunkCount:1, chunkBytes:65536
+    });
+    archiveBatch.set(archiveChunkRef, {
+      archiveId, uid:'archiveOwner', formatVersion:1, immutable:true,
+      index:0, byteLength:10, sha256:'c'.repeat(64), data:'aGlzdG9yaWNhbA=='
+    });
+    archiveBatch.update(archiveCommonRef, {
+      items:{current:'kept'}, legacyArchives:{coachStatsV13Rows:{archiveId, sourceSha256:sourceHash, formatVersion:1}}
+    });
+    await assertSucceeds(archiveBatch.commit());
+    await assertFails(setDoc(archiveCommonRef, {items:{current:'kept'}}));
+    await assertFails(setDoc(archiveCommonRef, {items:{current:'kept', coachStatsV13Rows:'old-pwa'}, legacyArchives:{coachStatsV13Rows:{archiveId, sourceSha256:sourceHash, formatVersion:1}}}));
+    await assertFails(setDoc(archiveManifestRef, {sourceByteLength:11}, {merge:true}));
+    await assertFails(deleteDoc(archiveManifestRef));
+    await assertFails(deleteDoc(archiveCommonRef));
+    const foreignArchiveDb = environment.authenticatedContext('archiveForeign').firestore();
+    await assertFails(getDoc(doc(foreignArchiveDb, 'coachpulse_legacy_archives', 'archiveOwner', 'manifests', archiveId)));
+    process.stdout.write('Legacy archive guards passed\n');
     process.stdout.write('Checking staff privilege-escalation guards\n');
     const selfProvisionCases = [
       ['selfNoProfile', {role:'ENTRAINEUR', permissionLevel:'LECTEUR', status:'ACTIVE'}],

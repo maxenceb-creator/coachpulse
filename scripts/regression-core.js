@@ -1520,7 +1520,7 @@ function testFirestorePayloadBoundary(){
   assert.deepEqual(Object.keys(commonBaseContext.result), ['coachpulse:ordinary-setting'], 'Les historiques Match et Présences gérés par collections ne doivent plus entrer dans common_base.');
   assert.deepEqual(Object.keys(commonBaseContext.merged).sort(), ['coachpulse:ordinary-setting', 'coachpulse:presenceEvents:v1', 'legacyPreference', 'presenceSeanceV3_6_Excel'], 'La reconstruction doit conserver chaque copie legacy sans preuve explicite.');
   assert.deepEqual(Object.keys(commonBaseContext.provenMerged).sort(), ['coachpulse:ordinary-setting', 'coachpulse:presenceEvents:v1', 'legacyPreference'], 'Une autorisation de retrait ne doit agir que sur la clé legacy prouvée.');
-  assert(appSource.includes("const safePayload = firestorePayloadService.prepare(mergedPayload, {rootPath:'$', maxBytes:900 * 1024});"), 'La synchronisation globale doit nettoyer et borner le document complet juste avant écriture.');
+  assert(appSource.includes("const safePayload = firestorePayloadService.prepare(archiveResult.payload, {rootPath:'$', maxBytes:COMMON_BASE_MAX_BYTES});"), 'La synchronisation globale doit archiver, nettoyer et borner le document complet juste avant écriture.');
   assert(appSource.includes('...safePayload,'), 'setDoc doit recevoir le payload reconstruit, jamais le payload brut.');
   assert(appSource.includes("key.startsWith('firestore_')"), 'Les clés internes IndexedDB/Firestore ne doivent jamais être sauvegardées comme données métier.');
   assert(appSource.includes("'presenceSeanceV3_6_Excel',\n  'coachpulse:presenceEvents:v1'"), 'Le fichier Présences historique et le cache moderne doivent être gérés hors du document agrégé.');

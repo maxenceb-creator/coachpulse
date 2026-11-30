@@ -1,4 +1,4 @@
-const CACHE_NAME = 'coachpulse-v6-4-99-technical-tests-sync-hotfix';
+const CACHE_NAME = 'coachpulse-v6-4-100-safe-legacy-archive-v4';
 const APP_CACHE_PREFIX = 'coachpulse-';
 const CORE_ASSETS = [
   './', './index.html', './manifest.json', './app.js', './css/responsive.css',
@@ -9,6 +9,7 @@ const CORE_ASSETS = [
   './shared/services/match-statistics-service.js',
   './shared/services/presence-events-service.js',
   './shared/services/technical-tests-service.js',
+  './shared/services/legacy-archive-service.js',
   './shared/utils/client-write-protocol.js',
   './shared/utils/storage-service.js',
   './shared/utils/firestore-payload-service.js',

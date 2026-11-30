@@ -17,6 +17,8 @@ if(!firestorePayloadService) throw new Error('CoachPulseFirestorePayload doit ê
 const notifier = window.CoachPulseNotify;
 const syncStateService = window.CoachPulseSyncState;
 if(!syncStateService) throw new Error('CoachPulseSyncState doit être chargé avant app.js');
+const legacyArchiveService = window.CoachPulseLegacyArchive;
+if(!legacyArchiveService) throw new Error('CoachPulseLegacyArchive doit être chargé avant app.js');
 function notifyUser(message, type='info', options={}){
   if(notifier?.show) return notifier.show(message, {...options, type});
   const method = type === 'error' ? 'error' : type === 'warn' ? 'warn' : 'info';
@@ -73,7 +75,7 @@ const CLOUD_SYNC_LOCAL_ONLY_KEYS = new Set([
 const DATA_CACHE_TTL_MS = 5 * 60 * 1000;
 const CLOUD_PLAYERS_REFRESH_THROTTLE_MS = 30 * 1000;
 const APP_SHELL_CACHE_PREFIX = 'coachpulse-';
-const APP_SHELL_VERSION = '20261125-technical-tests-sync-hotfix-v95';
+const APP_SHELL_VERSION = '20261130-safe-legacy-archive-v4';
 const APP_SHELL_VERSION_KEY = 'coachpulse:appShellVersion';
 const APP_SHELL_REFRESH_KEY = 'coachpulse:appShellRefreshVersion';
 const appDataCache = {
@@ -1501,6 +1503,53 @@ function mergedCommonBaseItems(existingItems={}, localItems={}, options={}){
     preserved[key] = value;
   });
   return {...preserved, ...(localItems || {})};
+}
+const COMMON_BASE_MAX_BYTES = 900 * 1024;
+async function archiveLegacyItemsForBudget(transaction, latestSnap, mergedPayload, syncUser, requiredKeys=new Set()){
+  const latestData = latestSnap.exists() ? latestSnap.data() || {} : {};
+  const sourceItems = latestData.items && typeof latestData.items === 'object' ? latestData.items : {};
+  const nextPayload = {...mergedPayload, items:{...(mergedPayload.items || {})}};
+  const archiveRefs = {...(latestData.legacyArchives || {})};
+  const archives = [];
+  const size = () => firestorePayloadService.inspectSize(nextPayload, '$').bytes;
+  for(const key of legacyArchiveService.ALLOWED_KEYS){
+    const required = requiredKeys.has(key);
+    if(!required && size() <= COMMON_BASE_MAX_BYTES) continue;
+    if(!Object.prototype.hasOwnProperty.call(sourceItems, key)) continue;
+    const archive = await legacyArchiveService.createArchive({uid:syncUser.uid, key, value:sourceItems[key]});
+    archives.push(archive);
+    delete nextPayload.items[key];
+    archiveRefs[key] = {archiveId:archive.manifest.archiveId, sourceSha256:archive.manifest.sourceSha256, formatVersion:archive.manifest.formatVersion};
+  }
+  const totalWrites = 1 + archives.reduce((sum, archive) => sum + archive.chunks.length + 1, 0);
+  if(totalWrites > legacyArchiveService.MAX_TRANSACTION_WRITES) throw new legacyArchiveService.LegacyArchiveError('Limite globale de transaction dépassée.', 'transaction-limit');
+  if(size() > COMMON_BASE_MAX_BYTES) throw new legacyArchiveService.LegacyArchiveError(`Le document reste au-dessus du budget (${size()} octets).`, 'document-still-oversized');
+  const archiveDocuments = [];
+  for(const archive of archives){
+    const manifestRef = firebaseFns.doc(db, 'coachpulse_legacy_archives', syncUser.uid, 'manifests', archive.manifest.archiveId);
+    archiveDocuments.push({archive,manifestRef,existingManifest:await transaction.get(manifestRef)});
+  }
+  for(const {archive,manifestRef,existingManifest} of archiveDocuments){
+    if(existingManifest.exists()){
+      const existing = existingManifest.data() || {};
+      if(existing.sourceSha256 !== archive.manifest.sourceSha256 || existing.key !== archive.manifest.key || existing.uid !== syncUser.uid) throw new legacyArchiveService.LegacyArchiveError('Collision d’archive déterministe.', 'archive-collision');
+      continue;
+    }
+    transaction.set(manifestRef, {...archive.manifest, createdAtIso:new Date().toISOString(), createdByClient:CLIENT_ID});
+    archive.chunks.forEach(chunk => transaction.set(firebaseFns.doc(db, 'coachpulse_legacy_archives', syncUser.uid, 'manifests', archive.manifest.archiveId, 'chunks', String(chunk.index).padStart(3, '0')), {...chunk,archiveId:archive.manifest.archiveId,uid:syncUser.uid,formatVersion:archive.manifest.formatVersion,immutable:true}));
+  }
+  return {payload:nextPayload, archiveRefs, archivedKeys:archives.map(archive => archive.manifest.key)};
+}
+async function loadLegacyArchiveForExport(key, archiveId){
+  if(!currentUser || !db) throw new Error('Connexion requise.');
+  if(!legacyArchiveService.ALLOWED_KEYS.includes(key)) throw new Error('Clé d’archive non autorisée.');
+  const manifestRef = firebaseFns.doc(db, 'coachpulse_legacy_archives', currentUser.uid, 'manifests', archiveId);
+  const manifestSnap = await firebaseFns.getDocFromServer(manifestRef);
+  if(!manifestSnap.exists()) throw new Error('Archive introuvable.');
+  const chunksSnap = await firebaseFns.getDocs(firebaseFns.query(firebaseFns.collection(db, 'coachpulse_legacy_archives', currentUser.uid, 'manifests', archiveId, 'chunks'), firebaseFns.orderBy('index','asc')));
+  const manifest = manifestSnap.data(), chunks = chunksSnap.docs.map(docSnap => docSnap.data());
+  const value = await legacyArchiveService.restoreArchive(manifest, chunks, {uid:currentUser.uid,key});
+  return {manifest,chunks,value,exportJson:legacyArchiveService.exportArchive(manifest,chunks)};
 }
 function countLocalDataItems(){
   return storage.keys().filter(key => key.startsWith('coachpulse:')).length;
@@ -7445,7 +7494,7 @@ var adminMergeDuplicatePlan = typeof adminMergeDuplicatePlan === 'function' ? ad
 var adminAnalyzeCleanPlayersReference = typeof adminAnalyzeCleanPlayersReference === 'function' ? adminAnalyzeCleanPlayersReference : (async () => ({items:[], count:0}));
 var adminApplyCleanPlayersReference = typeof adminApplyCleanPlayersReference === 'function' ? adminApplyCleanPlayersReference : (async () => ({updated:0}));
 window.CoachPulseCentralData = {collections:FIRESTORE_COLLECTIONS, modules:getModuleCatalog, moduleRegistry:getModuleCatalog, seasonFromDate, currentSeason, normalizePlayer, matchSyncCapabilities, matchSaveToFirestore, matchSavePostMatchTransactional, matchListFromFirestore, playerForSeason, playerSeasonSnapshot, categorySnapshotForSeason, listPlayers, listTeams, getPlayer, mergeTechnicalPlayerFootHints, playerMeasurementsCapabilities, playerMeasurementsList, playerMeasurementsAdd, playerMeasurementsUpdate, playerMeasurementsDelete, medicalCapabilities, medicalListPlayers, medicalListData, medicalSaveInjury, medicalAddUpdate, medicalDeleteInjuries, medicalExport, athleticCapabilities, athleticListData, athleticSaveTest, athleticDeleteTest, athleticExport, technicalCapabilities, technicalListData, technicalSaveTest, technicalDeleteTest, presenceListEvents, presenceListEventsByMonth, presenceLoadEventAttendance, presenceSaveEvent, presenceDeleteEvent, presenceLoadSettings, presenceSaveSettings, presenceSubscribeEvents, presenceSubscribeEventsByMonth, presenceSubscribeSettings, playerProfileLoadData, teamProfileLoadData, collectCentralFirestoreDocs, migrateLocalDataToCentralFirestore, pullCentralPlayersToLocal, exportCentralFirestore, importPlayerRowsToFirestore, parseImportFile, buildImportPlan, analyzeImportAgainstFirestore, simulateDataHubSync, syncDataHubItems, readSyncLogs, adminListPlayers, adminBuildDuplicateMergePlan, adminMergeDuplicatePlan, adminRepairPlayerIdsByIdentity, adminRepairTeamIds, adminAnalyzeCleanPlayersReference, adminApplyCleanPlayersReference, adminCreatePlayer, adminUpdatePlayer, adminArchivePlayer, adminDeletePlayer, adminReadChangeLogs, adminExportPlayers, adminListTeamsAndSettings, adminSaveTeam, adminArchiveTeam, adminSaveDatabaseOptions, adminMergePlayers};
-Object.assign(window.CoachPulseCentralData, {matchPrepareHistoricalEventsRevision, technicalDataStatus, accessContext, getAuthorizedTeamIds, canViewModule, canEditModule, canDeleteData, canAccessTeam:canAccessTeamId, canAccessPlayer:canAccessPlayerRecord, canAccessAllPlayersForModule, canAccessPlayerForModule, canAccessRecord, filterAuthorizedTeams, filterAuthorizedPlayers, filterAuthorizedPlayersForModule, filterAuthorizedRecords, filterAuthorizedRecordsForModule});
+Object.assign(window.CoachPulseCentralData, {matchPrepareHistoricalEventsRevision, technicalDataStatus, accessContext, getAuthorizedTeamIds, canViewModule, canEditModule, canDeleteData, canAccessTeam:canAccessTeamId, canAccessPlayer:canAccessPlayerRecord, canAccessAllPlayersForModule, canAccessPlayerForModule, canAccessRecord, filterAuthorizedTeams, filterAuthorizedPlayers, filterAuthorizedPlayersForModule, filterAuthorizedRecords, filterAuthorizedRecordsForModule, loadLegacyArchiveForExport});
 function instrumentCentralDataBoundaries(){
   const operations = {
     listPlayers:['players:load','sync','players'], listTeams:['teams:load','sync','teams'], getPlayer:['player:load','loading','player-profile'],
@@ -7531,7 +7580,9 @@ async function syncCloud(manual=false){
         assertSyncCloudAttemptCurrent(syncAttempt, syncUser.uid, syncScope);
       }
       const mergedPayload = {...payload, items:mergedCommonBaseItems(latestItems, payload.items, {removableLegacyKeys:legacyReconciliation.removableLegacyKeys})};
-      const safePayload = firestorePayloadService.prepare(mergedPayload, {rootPath:'$', maxBytes:900 * 1024});
+      const archiveResult = await archiveLegacyItemsForBudget(transaction, latestSnap, mergedPayload, syncUser, legacyReconciliation.removableLegacyKeys);
+      assertSyncCloudAttemptCurrent(syncAttempt, syncUser.uid, syncScope);
+      const safePayload = firestorePayloadService.prepare(archiveResult.payload, {rootPath:'$', maxBytes:COMMON_BASE_MAX_BYTES});
       itemsHash = hashItems(safePayload.items);
       const cloudDocument = {
         ...safePayload,
@@ -7540,7 +7591,8 @@ async function syncCloud(manual=false){
         updatedBy:syncUser.uid,
         updatedByEmail:syncUser.email,
         updatedByClient:CLIENT_ID,
-        itemsHash
+        itemsHash,
+        legacyArchives:archiveResult.archiveRefs
       };
       assertSyncCloudAttemptCurrent(syncAttempt, syncUser.uid, syncScope);
       if(latestSnap.exists()) transaction.update(ref, cloudDocument);
