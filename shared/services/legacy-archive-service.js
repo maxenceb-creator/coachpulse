@@ -1,10 +1,13 @@
 // Versioned, deterministic and bounded archive format for legacy common-base values.
 (function(global){
   const FORMAT_VERSION = 1;
-  const DEFAULT_CHUNK_BYTES = 64 * 1024;
-  const MAX_CHUNKS = 16;
+  // Firestore Rules may read at most 10 documents for the common-base update.
+  // Four chunks also keep Rules evaluation below its 1,000-expression ceiling.
+  const DEFAULT_CHUNK_BYTES = 256 * 1024;
+  const MAX_CHUNKS = 4;
   const MAX_SOURCE_BYTES = 1024 * 1024;
   const MAX_TRANSACTION_WRITES = 40;
+  const MAX_RULE_DOCUMENT_ACCESSES = 10;
   const ALLOWED_KEYS = Object.freeze(['presenceSeanceV3_6_Excel','coachStatsV170','coachpulse:athleticTests','coachStatsV13Rows','coachpulse:technicalPlayerFootHints']);
   const allowedKeySet = new Set(ALLOWED_KEYS);
   class LegacyArchiveError extends Error { constructor(message, code='archive-invalid'){ super(message); this.name='LegacyArchiveError'; this.code=code; } }
@@ -93,7 +96,7 @@
     return decodeValue(envelope.value);
   }
   function exportArchive(manifest,chunks){ return JSON.stringify({manifest,chunks},null,2); }
-  const service={FORMAT_VERSION,DEFAULT_CHUNK_BYTES,MAX_CHUNKS,MAX_SOURCE_BYTES,MAX_TRANSACTION_WRITES,ALLOWED_KEYS,LegacyArchiveError,createArchive,restoreArchive,exportArchive};
+  const service={FORMAT_VERSION,DEFAULT_CHUNK_BYTES,MAX_CHUNKS,MAX_SOURCE_BYTES,MAX_TRANSACTION_WRITES,MAX_RULE_DOCUMENT_ACCESSES,ALLOWED_KEYS,LegacyArchiveError,createArchive,restoreArchive,exportArchive};
   global.CoachPulseLegacyArchive=service;
   if(typeof module!=='undefined'&&module.exports) module.exports=service;
 })(typeof window!=='undefined'?window:globalThis);

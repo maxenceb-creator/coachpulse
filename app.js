@@ -1523,6 +1523,8 @@ async function archiveLegacyItemsForBudget(transaction, latestSnap, mergedPayloa
   }
   const totalWrites = 1 + archives.reduce((sum, archive) => sum + archive.chunks.length + 1, 0);
   if(totalWrites > legacyArchiveService.MAX_TRANSACTION_WRITES) throw new legacyArchiveService.LegacyArchiveError('Limite globale de transaction dépassée.', 'transaction-limit');
+  const ruleDocumentAccesses = archives.reduce((sum, archive) => sum + archive.chunks.length + 1, 0);
+  if(ruleDocumentAccesses > legacyArchiveService.MAX_RULE_DOCUMENT_ACCESSES) throw new legacyArchiveService.LegacyArchiveError('Limite d’accès documentaire des Rules dépassée.', 'rules-access-limit');
   if(size() > COMMON_BASE_MAX_BYTES) throw new legacyArchiveService.LegacyArchiveError(`Le document reste au-dessus du budget (${size()} octets).`, 'document-still-oversized');
   const archiveDocuments = [];
   for(const archive of archives){
@@ -1533,6 +1535,14 @@ async function archiveLegacyItemsForBudget(transaction, latestSnap, mergedPayloa
     if(existingManifest.exists()){
       const existing = existingManifest.data() || {};
       if(existing.sourceSha256 !== archive.manifest.sourceSha256 || existing.key !== archive.manifest.key || existing.uid !== syncUser.uid) throw new legacyArchiveService.LegacyArchiveError('Collision d’archive déterministe.', 'archive-collision');
+      const existingChunks = [];
+      for(let index=0; index<archive.manifest.chunkCount; index+=1){
+        const chunkRef = firebaseFns.doc(db, 'coachpulse_legacy_archives', syncUser.uid, 'manifests', archive.manifest.archiveId, 'chunks', String(index).padStart(3, '0'));
+        const chunkSnap = await transaction.get(chunkRef);
+        if(!chunkSnap.exists()) throw new legacyArchiveService.LegacyArchiveError('Archive préexistante incomplète.', 'chunk-missing');
+        existingChunks.push(chunkSnap.data());
+      }
+      await legacyArchiveService.restoreArchive(existing, existingChunks, {uid:syncUser.uid,key:archive.manifest.key});
       continue;
     }
     transaction.set(manifestRef, {...archive.manifest, createdAtIso:new Date().toISOString(), createdByClient:CLIENT_ID});

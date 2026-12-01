@@ -414,7 +414,7 @@ async function main() {
     archiveBatch.set(archiveManifestRef, {
       archiveId, uid:'archiveOwner', key:'coachStatsV13Rows', formatVersion:1,
       algorithm:'SHA-256', encoding:'tagged-json/base64', immutable:true,
-      sourceSha256:sourceHash, sourceByteLength:10, chunkCount:1, chunkBytes:65536
+      sourceSha256:sourceHash, sourceByteLength:10, chunkCount:1, chunkBytes:262144
     });
     archiveBatch.set(archiveChunkRef, {
       archiveId, uid:'archiveOwner', formatVersion:1, immutable:true,
@@ -431,6 +431,101 @@ async function main() {
     await assertFails(deleteDoc(archiveCommonRef));
     const foreignArchiveDb = environment.authenticatedContext('archiveForeign').firestore();
     await assertFails(getDoc(doc(foreignArchiveDb, 'coachpulse_legacy_archives', 'archiveOwner', 'manifests', archiveId)));
+
+    const archiveFixture = async ({uid, keys, chunkCounts, expectedSuccess=true}) => {
+      const fixtureDb = environment.authenticatedContext(uid).firestore();
+      const commonRef = doc(fixtureDb, 'coachpulse_common_base', uid);
+      const initialItems = {current:'kept'};
+      keys.forEach(key => { initialItems[key] = `legacy-${key}`; });
+      await assertSucceeds(setDoc(commonRef, {items:initialItems}));
+      const batch = writeBatch(fixtureDb), refs = {}, nextItems = {current:'kept'};
+      keys.forEach((key, archiveIndex) => {
+        const id = String(archiveIndex + 1).repeat(64).slice(0, 64);
+        const hash = String(archiveIndex + 6).repeat(64).slice(0, 64);
+        refs[key] = {archiveId:id, sourceSha256:hash, formatVersion:1};
+        batch.set(doc(fixtureDb, 'coachpulse_legacy_archives', uid, 'manifests', id), {
+          archiveId:id, uid, key, formatVersion:1, algorithm:'SHA-256', encoding:'tagged-json/base64', immutable:true,
+          sourceSha256:hash, sourceByteLength:chunkCounts[archiveIndex], chunkCount:chunkCounts[archiveIndex], chunkBytes:262144
+        });
+        for(let index=0; index<chunkCounts[archiveIndex]; index+=1){
+          batch.set(doc(fixtureDb, 'coachpulse_legacy_archives', uid, 'manifests', id, 'chunks', String(index).padStart(3, '0')), {
+            archiveId:id, uid, formatVersion:1, immutable:true, index, byteLength:1, sha256:'c'.repeat(64), data:'YQ=='
+          });
+        }
+      });
+      batch.update(commonRef, {items:nextItems, legacyArchives:refs});
+      if(expectedSuccess) await assertSucceeds(batch.commit());
+      else {
+        await assertFails(batch.commit());
+        assert.deepEqual((await getDoc(commonRef)).data().items, initialItems, 'Un refus ne doit jamais retirer les clés sources.');
+      }
+      return {fixtureDb,commonRef,refs};
+    };
+
+    await archiveFixture({uid:'archiveOneChunk', keys:['coachStatsV13Rows'], chunkCounts:[1]});
+    await archiveFixture({uid:'archiveTwoChunks', keys:['coachStatsV13Rows'], chunkCounts:[2]});
+    await archiveFixture({uid:'archiveFourChunks', keys:['coachStatsV13Rows'], chunkCounts:[4]});
+    await archiveFixture({uid:'archiveTwoArchives', keys:['coachStatsV13Rows','coachStatsV170'], chunkCounts:[1,1]});
+    await archiveFixture({
+      uid:'archiveAccessLimit',
+      keys:['coachStatsV13Rows','coachStatsV170','presenceSeanceV3_6_Excel','coachpulse:athleticTests','coachpulse:technicalPlayerFootHints'],
+      chunkCounts:[4,4,4,4,4],
+      expectedSuccess:false
+    });
+
+    const sixteenDb = environment.authenticatedContext('archiveSixteenChunks').firestore();
+    const sixteenManifest = doc(sixteenDb, 'coachpulse_legacy_archives', 'archiveSixteenChunks', 'manifests', 'd'.repeat(64));
+    await assertFails(setDoc(sixteenManifest, {
+      archiveId:'d'.repeat(64), uid:'archiveSixteenChunks', key:'coachStatsV13Rows', formatVersion:1,
+      algorithm:'SHA-256', encoding:'tagged-json/base64', immutable:true,
+      sourceSha256:'e'.repeat(64), sourceByteLength:16, chunkCount:16, chunkBytes:262144
+    }));
+
+    const missingDb = environment.authenticatedContext('archiveMissingChunk').firestore();
+    const missingCommon = doc(missingDb, 'coachpulse_common_base', 'archiveMissingChunk');
+    await assertSucceeds(setDoc(missingCommon, {items:{coachStatsV13Rows:'source'}}));
+    const missingBatch = writeBatch(missingDb), missingId = 'e'.repeat(64), missingHash = 'f'.repeat(64);
+    missingBatch.set(doc(missingDb, 'coachpulse_legacy_archives', 'archiveMissingChunk', 'manifests', missingId), {
+      archiveId:missingId, uid:'archiveMissingChunk', key:'coachStatsV13Rows', formatVersion:1,
+      algorithm:'SHA-256', encoding:'tagged-json/base64', immutable:true,
+      sourceSha256:missingHash, sourceByteLength:2, chunkCount:2, chunkBytes:262144
+    });
+    missingBatch.set(doc(missingDb, 'coachpulse_legacy_archives', 'archiveMissingChunk', 'manifests', missingId, 'chunks', '000'), {
+      archiveId:missingId, uid:'archiveMissingChunk', formatVersion:1, immutable:true, index:0, byteLength:1, sha256:'a'.repeat(64), data:'YQ=='
+    });
+    missingBatch.update(missingCommon, {items:{}, legacyArchives:{coachStatsV13Rows:{archiveId:missingId,sourceSha256:missingHash,formatVersion:1}}});
+    await assertFails(missingBatch.commit());
+    assert.equal((await getDoc(missingCommon)).data().items.coachStatsV13Rows, 'source');
+
+    await environment.withSecurityRulesDisabled(async context => {
+      const adminDb = context.firestore(), uid = 'archiveIncompleteExisting', id = '1'.repeat(64);
+      await setDoc(doc(adminDb, 'coachpulse_common_base', uid), {items:{coachStatsV13Rows:'source'}});
+      await setDoc(doc(adminDb, 'coachpulse_legacy_archives', uid, 'manifests', id), {
+        archiveId:id, uid, key:'coachStatsV13Rows', formatVersion:1, algorithm:'SHA-256', encoding:'tagged-json/base64', immutable:true,
+        sourceSha256:'2'.repeat(64), sourceByteLength:2, chunkCount:2, chunkBytes:262144
+      });
+      await setDoc(doc(adminDb, 'coachpulse_legacy_archives', uid, 'manifests', id, 'chunks', '000'), {
+        archiveId:id, uid, formatVersion:1, immutable:true, index:0, byteLength:1, sha256:'3'.repeat(64), data:'YQ=='
+      });
+    });
+    const incompleteDb = environment.authenticatedContext('archiveIncompleteExisting').firestore();
+    const incompleteCommon = doc(incompleteDb, 'coachpulse_common_base', 'archiveIncompleteExisting');
+    await assertFails(setDoc(incompleteCommon, {items:{}, legacyArchives:{coachStatsV13Rows:{archiveId:'1'.repeat(64),sourceSha256:'2'.repeat(64),formatVersion:1}}}));
+    assert.equal((await getDoc(incompleteCommon)).data().items.coachStatsV13Rows, 'source');
+
+    const compatible = await archiveFixture({uid:'archiveCompatibility', keys:['coachStatsV13Rows'], chunkCounts:[1]});
+    await assertSucceeds(setDoc(compatible.commonRef, {items:{current:'ordinary', another:true}, legacyArchives:compatible.refs}));
+    await assertFails(setDoc(compatible.commonRef, {items:{current:'old-client-no-field'}}));
+    await assertFails(setDoc(compatible.commonRef, {items:{current:'old-full', coachStatsV13Rows:'reintroduced'}}));
+    await assertFails(setDoc(compatible.commonRef, {items:{current:'reintroduced', coachStatsV13Rows:'old'}, legacyArchives:compatible.refs}));
+    await assertFails(setDoc(compatible.commonRef, {items:{current:'modified-ref'}, legacyArchives:{coachStatsV13Rows:{...compatible.refs.coachStatsV13Rows,sourceSha256:'0'.repeat(64)}}}));
+    await assertFails(deleteDoc(compatible.commonRef));
+    const noArchiveDb = environment.authenticatedContext('archiveNoReferences').firestore();
+    const noArchiveRef = doc(noArchiveDb, 'coachpulse_common_base', 'archiveNoReferences');
+    await assertSucceeds(setDoc(noArchiveRef, {items:{current:'old-client'}}));
+    await assertSucceeds(setDoc(noArchiveRef, {items:{current:'old-client-updated'}}));
+    const fakeReferenceDb = environment.authenticatedContext('freshWithFakeReference').firestore();
+    await assertFails(setDoc(doc(fakeReferenceDb, 'coachpulse_common_base', 'freshWithFakeReference'), {items:{}, legacyArchives:{coachStatsV13Rows:{archiveId:'a'.repeat(64),sourceSha256:'b'.repeat(64),formatVersion:1}}}));
     process.stdout.write('Legacy archive guards passed\n');
     process.stdout.write('Checking staff privilege-escalation guards\n');
     const selfProvisionCases = [

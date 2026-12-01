@@ -226,7 +226,7 @@ assert.deepEqual(Array.from(pageContext.localRows(), item => item.technicalTestI
     'Avant réconciliation, le payload legacy doit reproduire le dépassement initial exact.'
   );
 
-  async function runSyncScenario(cloudRows, initialDocument=oversizedPayload){
+  async function runSyncScenario(cloudRows, initialDocument=oversizedPayload, options={}){
     const commonDocument = structuredClone(initialDocument);
     const technicalTests = structuredClone(cloudRows);
     const writes = [];
@@ -275,7 +275,9 @@ assert.deepEqual(Array.from(pageContext.localRows(), item => item.technicalTestI
         doc(_db, ...segments){ return {path:segments.join('/')}; },
         getDocFromServer:async () => ({exists:() => true, data:() => structuredClone(commonDocument)}),
         serverTimestamp:() => 'mock-server-timestamp', waitForPendingWrites:async () => {},
-        runTransaction:async (_db, callback) => callback({
+        runTransaction:async (_db, callback) => {
+          if(options.transactionError) throw options.transactionError;
+          return callback({
           get:async ref => ref?.path?.startsWith('coachpulse_legacy_archives/')
             ? ({exists:() => false, data:() => ({})})
             : ({exists:() => true, data:() => structuredClone(commonDocument)}),
@@ -284,7 +286,8 @@ assert.deepEqual(Array.from(pageContext.localRows(), item => item.technicalTestI
             if(ref?.path?.startsWith('coachpulse_legacy_archives/')) archiveWrites.push({path:ref.path,document:structuredClone(document)});
             else { writes.push(structuredClone(document)); Object.assign(commonDocument, structuredClone(document)); }
           }
-        })
+          });
+        }
       }
     });
     vm.runInContext(syncFunctions, context);
@@ -303,6 +306,11 @@ assert.deepEqual(Array.from(pageContext.localRows(), item => item.technicalTestI
   assert.ok(finalBytes < 900 * 1024, `Le payload réconcilié (${finalBytes} octets) doit rester sous 900 Kio.`);
   assert.equal(success.storageState.get('pending'), false);
   assert.equal(success.syncState.failed, false);
+
+  const deniedOldClient = await runSyncScenario(canonicalRows, oversizedPayload, {transactionError:Object.assign(new Error('Missing or insufficient permissions.'), {code:'permission-denied'})});
+  assert.equal(deniedOldClient.syncState.failed, true, 'Une écriture refusée doit rester en échec de synchronisation.');
+  assert.equal(deniedOldClient.syncState.confirmed, false, 'Une écriture refusée ne doit jamais être confirmée.');
+  assert.equal(deniedOldClient.storageState.get('pending'), true, 'Une écriture refusée doit rester marquée non synchronisée.');
 
   for(const unsafeRows of [canonicalRows.slice(0, -1), canonicalRows.map((item, index) => index === 0 ? {...item, comment:'divergent'} : item)]){
     const unsafe = await runSyncScenario(unsafeRows);
