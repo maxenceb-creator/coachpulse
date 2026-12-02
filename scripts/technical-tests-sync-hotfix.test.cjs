@@ -5,6 +5,7 @@ const vm = require('node:vm');
 const appSource = fs.readFileSync('app.js', 'utf8');
 const pageSource = fs.readFileSync('pages/tests-techniques.html', 'utf8');
 const firestorePayloadService = require('../shared/utils/firestore-payload-service.js');
+const legacyArchiveService = require('../shared/services/legacy-archive-service.js');
 
 function sourceBetween(source, start, end){
   const from = source.indexOf(start);
@@ -225,10 +226,11 @@ assert.deepEqual(Array.from(pageContext.localRows(), item => item.technicalTestI
     'Avant réconciliation, le payload legacy doit reproduire le dépassement initial exact.'
   );
 
-  async function runSyncScenario(cloudRows, initialDocument=oversizedPayload){
+  async function runSyncScenario(cloudRows, initialDocument=oversizedPayload, options={}){
     const commonDocument = structuredClone(initialDocument);
     const technicalTests = structuredClone(cloudRows);
     const writes = [];
+    const archiveWrites = [];
     const storageState = new Map();
     const syncState = {
       token:'attempt-sync-cloud', current:true, confirmed:false, failed:false,
@@ -243,7 +245,7 @@ assert.deepEqual(Array.from(pageContext.localRows(), item => item.technicalTestI
       console, navigator:{onLine:true}, applyingCloud:false, db:{kind:'mock-firestore'},
       currentUser:{uid:'uid-a', email:'coach@example.test'}, CLIENT_ID:'behavior-test-client',
       FIRESTORE_MANAGED_LOCAL_KEYS:new Set(['coachStatsV13Rows']), CLOUD_SYNC_LOCAL_ONLY_KEYS:new Set(),
-      firestorePayloadService, syncStateService:syncState,
+      firestorePayloadService, legacyArchiveService, syncStateService:syncState,
       snapshotLocalData(){}, updateSyncState(){}, updateCloudKpis(){}, notifySuccess(){}, notifyError(){},
       safeLoadingCall(){ return {end(){}, fail(){}}; }, loadingFailureContext(){ return {}; },
       cleanError(error){ return error.message; }, debugPerfEnabled(){ return false; },
@@ -270,19 +272,28 @@ assert.deepEqual(Array.from(pageContext.localRows(), item => item.technicalTestI
         markPendingSync(){ storageState.set('pending', true); }
       },
       firebaseFns:{
+        doc(_db, ...segments){ return {path:segments.join('/')}; },
         getDocFromServer:async () => ({exists:() => true, data:() => structuredClone(commonDocument)}),
         serverTimestamp:() => 'mock-server-timestamp', waitForPendingWrites:async () => {},
-        runTransaction:async (_db, callback) => callback({
-          get:async () => ({exists:() => true, data:() => structuredClone(commonDocument)}),
+        runTransaction:async (_db, callback) => {
+          if(options.transactionError) throw options.transactionError;
+          return callback({
+          get:async ref => ref?.path?.startsWith('coachpulse_legacy_archives/')
+            ? ({exists:() => false, data:() => ({})})
+            : ({exists:() => true, data:() => structuredClone(commonDocument)}),
           update(_ref, document){ writes.push(structuredClone(document)); Object.assign(commonDocument, structuredClone(document)); },
-          set(_ref, document){ writes.push(structuredClone(document)); Object.assign(commonDocument, structuredClone(document)); }
-        })
+          set(ref, document){
+            if(ref?.path?.startsWith('coachpulse_legacy_archives/')) archiveWrites.push({path:ref.path,document:structuredClone(document)});
+            else { writes.push(structuredClone(document)); Object.assign(commonDocument, structuredClone(document)); }
+          }
+          });
+        }
       }
     });
     vm.runInContext(syncFunctions, context);
     await context.syncCloud(false);
     await Promise.resolve();
-    return {commonDocument, technicalTests, writes, storageState, syncState};
+    return {commonDocument, technicalTests, writes, archiveWrites, storageState, syncState};
   }
 
   const success = await runSyncScenario(canonicalRows);
@@ -296,13 +307,20 @@ assert.deepEqual(Array.from(pageContext.localRows(), item => item.technicalTestI
   assert.equal(success.storageState.get('pending'), false);
   assert.equal(success.syncState.failed, false);
 
+  const deniedOldClient = await runSyncScenario(canonicalRows, oversizedPayload, {transactionError:Object.assign(new Error('Missing or insufficient permissions.'), {code:'permission-denied'})});
+  assert.equal(deniedOldClient.syncState.failed, true, 'Une écriture refusée doit rester en échec de synchronisation.');
+  assert.equal(deniedOldClient.syncState.confirmed, false, 'Une écriture refusée ne doit jamais être confirmée.');
+  assert.equal(deniedOldClient.storageState.get('pending'), true, 'Une écriture refusée doit rester marquée non synchronisée.');
+
   for(const unsafeRows of [canonicalRows.slice(0, -1), canonicalRows.map((item, index) => index === 0 ? {...item, comment:'divergent'} : item)]){
     const unsafe = await runSyncScenario(unsafeRows);
-    assert.equal(unsafe.writes.length, 0, 'Une preuve manquante ou divergente ne doit produire aucune écriture destructive.');
-    assert.equal(Object.hasOwn(unsafe.commonDocument.items, 'coachStatsV13Rows'), true, 'La clé legacy doit être conservée si la preuve échoue.');
+    assert.equal(unsafe.writes.length, 1, 'Le dépassement doit pouvoir être résolu par archivage exact même sans preuve de migration métier.');
+    assert.equal(Object.hasOwn(unsafe.commonDocument.items, 'coachStatsV13Rows'), false, 'La clé legacy surdimensionnée est retirée uniquement dans la transaction qui crée son archive.');
+    assert.ok(unsafe.archiveWrites.some(write => write.path.includes('/manifests/')), 'Le manifeste doit être créé dans la même tentative.');
+    assert.ok(unsafe.archiveWrites.some(write => write.path.includes('/chunks/')), 'Les chunks doivent être créés dans la même tentative.');
     assert.deepEqual(unsafe.commonDocument.items.sharedModule, {kept:true, label:'donnée commune'});
-    assert.equal(unsafe.storageState.get('pending'), true);
-    assert.equal(unsafe.syncState.failed, true);
+    assert.equal(unsafe.storageState.get('pending'), false);
+    assert.equal(unsafe.syncState.failed, false);
   }
   const compactLegacy = {
     version:'CoachPulse PWA', savedAt:'2026-11-25T10:00:00.000Z', user:{uid:'uid-a'},

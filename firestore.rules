@@ -943,9 +943,119 @@ service cloud.firestore {
       allow delete: if noDelete();
     }
 
+    function isLegacyArchiveKey(key) {
+      return key in ['presenceSeanceV3_6_Excel', 'coachStatsV170', 'coachpulse:athleticTests',
+        'coachStatsV13Rows', 'coachpulse:technicalPlayerFootHints'];
+    }
+
+    function validArchiveRef(uid, key, refs) {
+      let ref = refs[key];
+      let archive = getAfter(/databases/$(database)/documents/coachpulse_legacy_archives/$(uid)/manifests/$(ref.archiveId)).data;
+      return refs is map && refs.keys().hasAll([key]) && ref is map
+        && ref.keys().hasOnly(['archiveId', 'sourceSha256', 'formatVersion'])
+        && ref.archiveId is string && ref.archiveId.matches('^[0-9a-f]{64}$')
+        && ref.sourceSha256 is string && ref.sourceSha256.matches('^[0-9a-f]{64}$') && ref.formatVersion == 1
+        && archive.uid == uid && archive.archiveId == ref.archiveId && archive.key == key
+        && archive.sourceSha256 == ref.sourceSha256 && archive.formatVersion == 1
+        && archive.algorithm == 'SHA-256' && archive.encoding == 'tagged-json/base64'
+        && archive.immutable == true && archive.chunkCount is int
+        && archive.chunkCount >= 1 && archive.chunkCount <= 4
+        && allLegacyArchiveChunksExist(uid, ref.archiveId, archive.chunkCount);
+    }
+
+    function allLegacyArchiveChunksExist(uid, archiveId, count) {
+      return existsAfter(/databases/$(database)/documents/coachpulse_legacy_archives/$(uid)/manifests/$(archiveId)/chunks/000)
+        && (count <= 1 || existsAfter(/databases/$(database)/documents/coachpulse_legacy_archives/$(uid)/manifests/$(archiveId)/chunks/001))
+        && (count <= 2 || existsAfter(/databases/$(database)/documents/coachpulse_legacy_archives/$(uid)/manifests/$(archiveId)/chunks/002))
+        && (count <= 3 || existsAfter(/databases/$(database)/documents/coachpulse_legacy_archives/$(uid)/manifests/$(archiveId)/chunks/003));
+    }
+
+    function validLegacyRemoval(uid) {
+      let before = resource.data.get('items', {});
+      let after = request.resource.data.get('items', {});
+      let refs = request.resource.data.get('legacyArchives', {});
+      return (!before.keys().hasAny(['presenceSeanceV3_6_Excel']) || after.keys().hasAny(['presenceSeanceV3_6_Excel']) || validArchiveRef(uid, 'presenceSeanceV3_6_Excel', refs))
+        && (!before.keys().hasAny(['coachStatsV170']) || after.keys().hasAny(['coachStatsV170']) || validArchiveRef(uid, 'coachStatsV170', refs))
+        && (!before.keys().hasAny(['coachpulse:athleticTests']) || after.keys().hasAny(['coachpulse:athleticTests']) || validArchiveRef(uid, 'coachpulse:athleticTests', refs))
+        && (!before.keys().hasAny(['coachStatsV13Rows']) || after.keys().hasAny(['coachStatsV13Rows']) || validArchiveRef(uid, 'coachStatsV13Rows', refs))
+        && (!before.keys().hasAny(['coachpulse:technicalPlayerFootHints']) || after.keys().hasAny(['coachpulse:technicalPlayerFootHints']) || validArchiveRef(uid, 'coachpulse:technicalPlayerFootHints', refs));
+    }
+
+    function archivedKeysStayAbsent() {
+      let refs = request.resource.data.get('legacyArchives', {});
+      let items = request.resource.data.get('items', {});
+      return (!refs.keys().hasAny(['presenceSeanceV3_6_Excel']) || !items.keys().hasAny(['presenceSeanceV3_6_Excel']))
+        && (!refs.keys().hasAny(['coachStatsV170']) || !items.keys().hasAny(['coachStatsV170']))
+        && (!refs.keys().hasAny(['coachpulse:athleticTests']) || !items.keys().hasAny(['coachpulse:athleticTests']))
+        && (!refs.keys().hasAny(['coachStatsV13Rows']) || !items.keys().hasAny(['coachStatsV13Rows']))
+        && (!refs.keys().hasAny(['coachpulse:technicalPlayerFootHints']) || !items.keys().hasAny(['coachpulse:technicalPlayerFootHints']));
+    }
+
+    function archiveRefsAreAppendOnly() {
+      let before = resource.data.get('legacyArchives', {});
+      let after = request.resource.data.get('legacyArchives', {});
+      return (!before.keys().hasAny(['presenceSeanceV3_6_Excel']) || (after.keys().hasAny(['presenceSeanceV3_6_Excel']) && after.presenceSeanceV3_6_Excel == before.presenceSeanceV3_6_Excel))
+        && (!before.keys().hasAny(['coachStatsV170']) || (after.keys().hasAny(['coachStatsV170']) && after.coachStatsV170 == before.coachStatsV170))
+        && (!before.keys().hasAny(['coachpulse:athleticTests']) || (after.keys().hasAny(['coachpulse:athleticTests']) && after['coachpulse:athleticTests'] == before['coachpulse:athleticTests']))
+        && (!before.keys().hasAny(['coachStatsV13Rows']) || (after.keys().hasAny(['coachStatsV13Rows']) && after.coachStatsV13Rows == before.coachStatsV13Rows))
+        && (!before.keys().hasAny(['coachpulse:technicalPlayerFootHints']) || (after.keys().hasAny(['coachpulse:technicalPlayerFootHints']) && after['coachpulse:technicalPlayerFootHints'] == before['coachpulse:technicalPlayerFootHints']));
+    }
+
+    function newArchiveRefsMatchRemoval(uid) {
+      let beforeRefs = resource.data.get('legacyArchives', {});
+      let afterRefs = request.resource.data.get('legacyArchives', {});
+      let beforeItems = resource.data.get('items', {});
+      let afterItems = request.resource.data.get('items', {});
+      return (!afterRefs.keys().hasAny(['presenceSeanceV3_6_Excel']) || beforeRefs.keys().hasAny(['presenceSeanceV3_6_Excel']) || (beforeItems.keys().hasAny(['presenceSeanceV3_6_Excel']) && !afterItems.keys().hasAny(['presenceSeanceV3_6_Excel'])))
+        && (!afterRefs.keys().hasAny(['coachStatsV170']) || beforeRefs.keys().hasAny(['coachStatsV170']) || (beforeItems.keys().hasAny(['coachStatsV170']) && !afterItems.keys().hasAny(['coachStatsV170'])))
+        && (!afterRefs.keys().hasAny(['coachpulse:athleticTests']) || beforeRefs.keys().hasAny(['coachpulse:athleticTests']) || (beforeItems.keys().hasAny(['coachpulse:athleticTests']) && !afterItems.keys().hasAny(['coachpulse:athleticTests'])))
+        && (!afterRefs.keys().hasAny(['coachStatsV13Rows']) || beforeRefs.keys().hasAny(['coachStatsV13Rows']) || (beforeItems.keys().hasAny(['coachStatsV13Rows']) && !afterItems.keys().hasAny(['coachStatsV13Rows'])))
+        && (!afterRefs.keys().hasAny(['coachpulse:technicalPlayerFootHints']) || beforeRefs.keys().hasAny(['coachpulse:technicalPlayerFootHints']) || (beforeItems.keys().hasAny(['coachpulse:technicalPlayerFootHints']) && !afterItems.keys().hasAny(['coachpulse:technicalPlayerFootHints'])));
+    }
+
     match /coachpulse_common_base/{uid} {
-      allow read, write: if signedIn() && request.auth.uid == uid;
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.get('legacyArchives', {}).size() == 0;
+      allow update: if signedIn() && request.auth.uid == uid
+        && validLegacyRemoval(uid) && archivedKeysStayAbsent() && archiveRefsAreAppendOnly()
+        && newArchiveRefsMatchRemoval(uid);
       allow delete: if noDelete();
+    }
+
+    match /coachpulse_legacy_archives/{uid}/manifests/{archiveId} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.uid == uid && request.resource.data.archiveId == archiveId
+        && isLegacyArchiveKey(request.resource.data.key)
+        && request.resource.data.keys().hasAll(['sourceSha256', 'sourceByteLength', 'chunkCount'])
+        && request.resource.data.keys().hasOnly(['archiveId', 'uid', 'key', 'formatVersion', 'algorithm', 'encoding', 'sourceSha256', 'sourceByteLength', 'chunkCount', 'chunkBytes', 'immutable', 'createdAtIso', 'createdByClient'])
+        && request.resource.data.formatVersion == 1 && request.resource.data.algorithm == 'SHA-256'
+        && request.resource.data.encoding == 'tagged-json/base64' && request.resource.data.immutable == true
+        && request.resource.data.sourceSha256 is string && request.resource.data.sourceSha256.matches('^[0-9a-f]{64}$')
+        && request.resource.data.sourceByteLength is int && request.resource.data.sourceByteLength >= 0
+        && request.resource.data.sourceByteLength <= 1048576
+        && request.resource.data.chunkCount is int && request.resource.data.chunkCount >= 1
+        && request.resource.data.chunkCount <= 4
+        && request.resource.data.chunkBytes == 262144;
+      allow update, delete: if noDelete();
+
+      match /chunks/{chunkId} {
+        allow read: if signedIn() && request.auth.uid == uid;
+        allow create: if signedIn() && request.auth.uid == uid
+          && request.resource.data.uid == uid && request.resource.data.archiveId == archiveId
+          && request.resource.data.keys().hasOnly(['archiveId', 'uid', 'formatVersion', 'immutable', 'index', 'byteLength', 'sha256', 'data'])
+          && request.resource.data.formatVersion == 1 && request.resource.data.immutable == true
+          && request.resource.data.index is int && request.resource.data.index >= 0 && request.resource.data.index < 4
+          && ((request.resource.data.index == 0 && chunkId == '000')
+            || (request.resource.data.index == 1 && chunkId == '001')
+            || (request.resource.data.index == 2 && chunkId == '002')
+            || (request.resource.data.index == 3 && chunkId == '003'))
+          && request.resource.data.byteLength is int && request.resource.data.byteLength >= 0 && request.resource.data.byteLength <= 262144
+          && request.resource.data.sha256 is string && request.resource.data.sha256.matches('^[0-9a-f]{64}$')
+          && request.resource.data.data is string && request.resource.data.data.size() <= 349528;
+        allow update, delete: if noDelete();
+      }
     }
 
     match /players/{playerId} {
