@@ -432,6 +432,43 @@ async function main() {
     const foreignArchiveDb = environment.authenticatedContext('archiveForeign').firestore();
     await assertFails(getDoc(doc(foreignArchiveDb, 'coachpulse_legacy_archives', 'archiveOwner', 'manifests', archiveId)));
 
+    await environment.withSecurityRulesDisabled(async context => {
+      const transactionDb = context.firestore(), uid = 'archiveReadBeforeWrite';
+      const commonRef = doc(transactionDb, 'coachpulse_common_base', uid);
+      const missingRef = doc(transactionDb, 'coachpulse_legacy_archives', uid, 'manifests', '3'.repeat(64));
+      const existingRef = doc(transactionDb, 'coachpulse_legacy_archives', uid, 'manifests', '4'.repeat(64));
+      const existingChunks = [0, 1].map(index => doc(transactionDb, 'coachpulse_legacy_archives', uid, 'manifests', '4'.repeat(64), 'chunks', String(index).padStart(3, '0')));
+      await setDoc(commonRef, {items:{coachStatsV170:'first-source', coachStatsV13Rows:'second-source', current:'kept'}});
+      await setDoc(existingRef, {archiveId:'4'.repeat(64), uid, key:'coachStatsV13Rows', chunkCount:2});
+      await Promise.all(existingChunks.map((chunkRef, index) => setDoc(chunkRef, {index, data:index ? 'ZA==' : 'YQ=='})));
+
+      let orderingError;
+      try{
+        await runTransaction(transactionDb, async transaction => {
+          assert.equal((await transaction.get(missingRef)).exists(), false);
+          transaction.set(missingRef, {archiveId:'3'.repeat(64), uid, key:'coachStatsV170', chunkCount:1});
+          await transaction.get(existingRef);
+        });
+      }catch(error){ orderingError = error; }
+      assert.ok(orderingError, 'L’émulateur doit reproduire le get() interdit après le premier set().');
+      assert.equal((await getDoc(missingRef)).exists(), false, 'La transaction refusée ne doit rien écrire.');
+      assert.equal((await getDoc(commonRef)).data().items.coachStatsV170, 'first-source', 'La transaction refusée ne doit retirer aucune donnée.');
+
+      await runTransaction(transactionDb, async transaction => {
+        const missing = await transaction.get(missingRef);
+        const existing = await transaction.get(existingRef);
+        const chunks = [];
+        for(const chunkRef of existingChunks) chunks.push(await transaction.get(chunkRef));
+        assert.equal(missing.exists(), false);
+        assert.equal(existing.exists(), true);
+        assert.ok(chunks.every(chunk => chunk.exists()));
+        transaction.set(missingRef, {archiveId:'3'.repeat(64), uid, key:'coachStatsV170', chunkCount:1});
+        transaction.set(doc(transactionDb, 'coachpulse_legacy_archives', uid, 'manifests', '3'.repeat(64), 'chunks', '000'), {index:0, data:'Yg=='});
+        transaction.update(commonRef, {items:{current:'kept'}});
+      });
+      assert.deepEqual((await getDoc(commonRef)).data().items, {current:'kept'});
+    });
+
     const archiveFixture = async ({uid, keys, chunkCounts, expectedSuccess=true}) => {
       const fixtureDb = environment.authenticatedContext(uid).firestore();
       const commonRef = doc(fixtureDb, 'coachpulse_common_base', uid);

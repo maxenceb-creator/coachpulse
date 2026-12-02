@@ -1,8 +1,124 @@
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
 const archiveService = require('../shared/services/legacy-archive-service.js');
 const payloadService = require('../shared/utils/firestore-payload-service.js');
 
+const appSource = fs.readFileSync('app.js', 'utf8');
+function sourceBetween(source, start, end){
+  const from = source.indexOf(start), to = source.indexOf(end, from);
+  assert.ok(from >= 0 && to > from, `Bloc introuvable: ${start}`);
+  return source.slice(from, to);
+}
+
+function archiveTransactionContext(){
+  const context = vm.createContext({
+    Set, Date, Object,
+    firestorePayloadService:payloadService,
+    legacyArchiveService:archiveService,
+    COMMON_BASE_MAX_BYTES:900 * 1024,
+    CLIENT_ID:'test-client',
+    db:{},
+    firebaseFns:{doc:(_db, ...segments) => segments.join('/')}
+  });
+  vm.runInContext(sourceBetween(appSource, 'async function archiveLegacyItemsForBudget', 'async function loadLegacyArchiveForExport'), context);
+  return context;
+}
+
+function snapshot(value){
+  return value === undefined
+    ? {exists:() => false, data:() => undefined}
+    : {exists:() => true, data:() => structuredClone(value)};
+}
+
+function strictTransaction(documents){
+  let writing = false;
+  const operations = [];
+  return {
+    operations,
+    async get(ref){
+      assert.equal(writing, false, `transaction.get() après écriture: ${ref}`);
+      operations.push(['get', ref]);
+      return snapshot(documents.get(ref));
+    },
+    set(ref, value){ writing = true; operations.push(['set', ref]); documents.set(ref, structuredClone(value)); },
+    update(ref, value){ writing = true; operations.push(['update', ref]); documents.set(ref, structuredClone(value)); }
+  };
+}
+
+async function transactionArchive(uid, key, value){
+  return archiveService.createArchive({uid, key, value});
+}
+
+function seedArchive(documents, archive, corrupt=false){
+  const root = `coachpulse_legacy_archives/${archive.manifest.uid}/manifests/${archive.manifest.archiveId}`;
+  documents.set(root, structuredClone(archive.manifest));
+  archive.chunks.forEach((chunk, index) => documents.set(`${root}/chunks/${String(index).padStart(3, '0')}`, {
+    ...structuredClone(chunk),
+    ...(corrupt && index === 0 ? {data:`${chunk.data.slice(0, -4)}AAAA`} : {})
+  }));
+}
+
+async function runArchiveTransaction({existingKeys=[], corruptKey=''}){
+  const uid = 'uid-transaction';
+  const values = {
+    coachStatsV170:'Aé😀'.repeat(60000),
+    coachStatsV13Rows:'Bé😀'.repeat(60000)
+  };
+  const archives = new Map();
+  for(const [key, value] of Object.entries(values)) archives.set(key, await transactionArchive(uid, key, value));
+  assert.ok([...archives.values()].every(archive => archive.chunks.length > 1), 'Le scénario doit lire plusieurs chunks.');
+  const documents = new Map();
+  existingKeys.forEach(key => seedArchive(documents, archives.get(key), key === corruptKey));
+  const transaction = strictTransaction(documents);
+  const context = archiveTransactionContext();
+  const latestData = {items:{kept:'preserved', ...values}};
+  const latestSnap = {exists:() => true, data:() => structuredClone(latestData)};
+  const mainRef = `coachpulse_common_base/${uid}`;
+  let result;
+  try{
+    result = await context.archiveLegacyItemsForBudget(transaction, latestSnap, latestData, {uid}, new Set(Object.keys(values)));
+    transaction.update(mainRef, result.payload);
+  }catch(error){
+    return {error, transaction, documents, archives, mainRef};
+  }
+  return {result, transaction, documents, archives, mainRef};
+}
+
+async function transactionRegressionTests(){
+  for(const existingKeys of [
+    ['coachStatsV13Rows'],
+    ['coachStatsV170'],
+    ['coachStatsV170', 'coachStatsV13Rows']
+  ]){
+    const run = await runArchiveTransaction({existingKeys});
+    assert.equal(run.error, undefined);
+    assert.equal(run.documents.get(run.mainRef).items.kept, 'preserved');
+    assert.equal(Object.hasOwn(run.documents.get(run.mainRef).items, 'coachStatsV170'), false);
+    assert.equal(Object.hasOwn(run.documents.get(run.mainRef).items, 'coachStatsV13Rows'), false);
+    const firstWrite = run.transaction.operations.findIndex(([operation]) => operation !== 'get');
+    assert.ok(firstWrite >= 0);
+    assert.ok(run.transaction.operations.slice(firstWrite).every(([operation]) => operation !== 'get'));
+  }
+
+  const corrupted = await runArchiveTransaction({existingKeys:['coachStatsV13Rows'], corruptKey:'coachStatsV13Rows'});
+  assert.equal(corrupted.error?.code, 'chunk-corrupt');
+  assert.equal(corrupted.transaction.operations.some(([operation]) => operation === 'set' || operation === 'update'), false, 'Une corruption doit échouer avant tout retrait ou écriture.');
+  assert.equal(corrupted.documents.has(corrupted.mainRef), false);
+
+  const first = await runArchiveTransaction({existingKeys:[]});
+  assert.equal(first.error, undefined);
+  const secondDocuments = new Map([...first.documents].filter(([ref]) => ref !== first.mainRef));
+  const transaction = strictTransaction(secondDocuments);
+  const context = archiveTransactionContext();
+  const sourceItems = {kept:'preserved', coachStatsV170:'Aé😀'.repeat(60000), coachStatsV13Rows:'Bé😀'.repeat(60000)};
+  const rerun = await context.archiveLegacyItemsForBudget(transaction, {exists:() => true, data:() => ({items:structuredClone(sourceItems)})}, {items:structuredClone(sourceItems)}, {uid:'uid-transaction'}, new Set(['coachStatsV170','coachStatsV13Rows']));
+  transaction.update(first.mainRef, rerun.payload);
+  assert.equal(transaction.operations.filter(([operation]) => operation === 'set').length, 0, 'La relance ne doit pas réécrire les archives immuables.');
+}
+
 async function main(){
+  await transactionRegressionTests();
   const unicodeValue={current:'séance-été-😀',rawCategories:['U12','U13'],rows:[{date:'08/06/2026',score:17,deleted:false}],padding:'é😀'.repeat(40000)};
   const archive=await archiveService.createArchive({uid:'uid-a',key:'coachStatsV13Rows',value:unicodeValue,chunkBytes:65536});
   assert.ok(archive.chunks.length>1); assert.ok(archive.chunks.every(chunk=>chunk.byteLength<=65536));

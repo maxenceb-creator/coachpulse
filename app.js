@@ -1527,15 +1527,14 @@ async function archiveLegacyItemsForBudget(transaction, latestSnap, mergedPayloa
   if(ruleDocumentAccesses > legacyArchiveService.MAX_RULE_DOCUMENT_ACCESSES) throw new legacyArchiveService.LegacyArchiveError('Limite d’accès documentaire des Rules dépassée.', 'rules-access-limit');
   if(size() > COMMON_BASE_MAX_BYTES) throw new legacyArchiveService.LegacyArchiveError(`Le document reste au-dessus du budget (${size()} octets).`, 'document-still-oversized');
   const archiveDocuments = [];
+  // Phase A: read and validate every existing archive before scheduling any write.
   for(const archive of archives){
     const manifestRef = firebaseFns.doc(db, 'coachpulse_legacy_archives', syncUser.uid, 'manifests', archive.manifest.archiveId);
-    archiveDocuments.push({archive,manifestRef,existingManifest:await transaction.get(manifestRef)});
-  }
-  for(const {archive,manifestRef,existingManifest} of archiveDocuments){
+    const existingManifest = await transaction.get(manifestRef);
+    const existingChunks = [];
     if(existingManifest.exists()){
       const existing = existingManifest.data() || {};
       if(existing.sourceSha256 !== archive.manifest.sourceSha256 || existing.key !== archive.manifest.key || existing.uid !== syncUser.uid) throw new legacyArchiveService.LegacyArchiveError('Collision d’archive déterministe.', 'archive-collision');
-      const existingChunks = [];
       for(let index=0; index<archive.manifest.chunkCount; index+=1){
         const chunkRef = firebaseFns.doc(db, 'coachpulse_legacy_archives', syncUser.uid, 'manifests', archive.manifest.archiveId, 'chunks', String(index).padStart(3, '0'));
         const chunkSnap = await transaction.get(chunkRef);
@@ -1543,8 +1542,12 @@ async function archiveLegacyItemsForBudget(transaction, latestSnap, mergedPayloa
         existingChunks.push(chunkSnap.data());
       }
       await legacyArchiveService.restoreArchive(existing, existingChunks, {uid:syncUser.uid,key:archive.manifest.key});
-      continue;
     }
+    archiveDocuments.push({archive,manifestRef,existingManifest});
+  }
+  // Phase B: create only missing immutable archives; the caller then updates the common base.
+  for(const {archive,manifestRef,existingManifest} of archiveDocuments){
+    if(existingManifest.exists()) continue;
     transaction.set(manifestRef, {...archive.manifest, createdAtIso:new Date().toISOString(), createdByClient:CLIENT_ID});
     archive.chunks.forEach(chunk => transaction.set(firebaseFns.doc(db, 'coachpulse_legacy_archives', syncUser.uid, 'manifests', archive.manifest.archiveId, 'chunks', String(chunk.index).padStart(3, '0')), {...chunk,archiveId:archive.manifest.archiveId,uid:syncUser.uid,formatVersion:archive.manifest.formatVersion,immutable:true}));
   }
