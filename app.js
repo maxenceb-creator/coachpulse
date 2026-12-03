@@ -17,6 +17,8 @@ if(!firestorePayloadService) throw new Error('CoachPulseFirestorePayload doit ê
 const notifier = window.CoachPulseNotify;
 const syncStateService = window.CoachPulseSyncState;
 if(!syncStateService) throw new Error('CoachPulseSyncState doit être chargé avant app.js');
+const legacyArchiveService = window.CoachPulseLegacyArchive;
+if(!legacyArchiveService) throw new Error('CoachPulseLegacyArchive doit être chargé avant app.js');
 function notifyUser(message, type='info', options={}){
   if(notifier?.show) return notifier.show(message, {...options, type});
   const method = type === 'error' ? 'error' : type === 'warn' ? 'warn' : 'info';
@@ -61,6 +63,7 @@ const FIRESTORE_MANAGED_LOCAL_KEYS = new Set([
   'coachpulse:centralPlayers',
   'coachpulse:athleticTests',
   'coachpulse:medicalData',
+  'coachStatsV13Rows',
   'coachpulse:technicalPlayerFootHints'
 ]);
 const CLOUD_SYNC_LOCAL_ONLY_KEYS = new Set([
@@ -72,7 +75,7 @@ const CLOUD_SYNC_LOCAL_ONLY_KEYS = new Set([
 const DATA_CACHE_TTL_MS = 5 * 60 * 1000;
 const CLOUD_PLAYERS_REFRESH_THROTTLE_MS = 30 * 1000;
 const APP_SHELL_CACHE_PREFIX = 'coachpulse-';
-const APP_SHELL_VERSION = '20261015-release-v94';
+const APP_SHELL_VERSION = '20261130-safe-legacy-archive-v4';
 const APP_SHELL_VERSION_KEY = 'coachpulse:appShellVersion';
 const APP_SHELL_REFRESH_KEY = 'coachpulse:appShellRefreshVersion';
 const appDataCache = {
@@ -1489,12 +1492,77 @@ function buildBoundedAutoBackupPayload(payload, maxBytes=AUTO_BACKUP_MAX_BYTES){
   });
   return bounded;
 }
-function mergedCommonBaseItems(existingItems={}, localItems={}){
+function mergedCommonBaseItems(existingItems={}, localItems={}, options={}){
+  const removableLegacyKeys = options.removableLegacyKeys instanceof Set
+    ? options.removableLegacyKeys
+    : new Set(options.removableLegacyKeys || []);
   const preserved = {};
   Object.entries(existingItems && typeof existingItems === 'object' ? existingItems : {}).forEach(([key, value]) => {
-    if(!FIRESTORE_MANAGED_LOCAL_KEYS.has(key) && !CLOUD_SYNC_LOCAL_ONLY_KEYS.has(key)) preserved[key] = value;
+    if(CLOUD_SYNC_LOCAL_ONLY_KEYS.has(key)) return;
+    if(FIRESTORE_MANAGED_LOCAL_KEYS.has(key) && removableLegacyKeys.has(key)) return;
+    preserved[key] = value;
   });
   return {...preserved, ...(localItems || {})};
+}
+const COMMON_BASE_MAX_BYTES = 900 * 1024;
+async function archiveLegacyItemsForBudget(transaction, latestSnap, mergedPayload, syncUser, requiredKeys=new Set()){
+  const latestData = latestSnap.exists() ? latestSnap.data() || {} : {};
+  const sourceItems = latestData.items && typeof latestData.items === 'object' ? latestData.items : {};
+  const nextPayload = {...mergedPayload, items:{...(mergedPayload.items || {})}};
+  const archiveRefs = {...(latestData.legacyArchives || {})};
+  const archives = [];
+  const size = () => firestorePayloadService.inspectSize(nextPayload, '$').bytes;
+  for(const key of legacyArchiveService.ALLOWED_KEYS){
+    const required = requiredKeys.has(key);
+    if(!required && size() <= COMMON_BASE_MAX_BYTES) continue;
+    if(!Object.prototype.hasOwnProperty.call(sourceItems, key)) continue;
+    const archive = await legacyArchiveService.createArchive({uid:syncUser.uid, key, value:sourceItems[key]});
+    archives.push(archive);
+    delete nextPayload.items[key];
+    archiveRefs[key] = {archiveId:archive.manifest.archiveId, sourceSha256:archive.manifest.sourceSha256, formatVersion:archive.manifest.formatVersion};
+  }
+  const totalWrites = 1 + archives.reduce((sum, archive) => sum + archive.chunks.length + 1, 0);
+  if(totalWrites > legacyArchiveService.MAX_TRANSACTION_WRITES) throw new legacyArchiveService.LegacyArchiveError('Limite globale de transaction dépassée.', 'transaction-limit');
+  const ruleDocumentAccesses = archives.reduce((sum, archive) => sum + archive.chunks.length + 1, 0);
+  if(ruleDocumentAccesses > legacyArchiveService.MAX_RULE_DOCUMENT_ACCESSES) throw new legacyArchiveService.LegacyArchiveError('Limite d’accès documentaire des Rules dépassée.', 'rules-access-limit');
+  if(size() > COMMON_BASE_MAX_BYTES) throw new legacyArchiveService.LegacyArchiveError(`Le document reste au-dessus du budget (${size()} octets).`, 'document-still-oversized');
+  const archiveDocuments = [];
+  // Phase A: read and validate every existing archive before scheduling any write.
+  for(const archive of archives){
+    const manifestRef = firebaseFns.doc(db, 'coachpulse_legacy_archives', syncUser.uid, 'manifests', archive.manifest.archiveId);
+    const existingManifest = await transaction.get(manifestRef);
+    const existingChunks = [];
+    if(existingManifest.exists()){
+      const existing = existingManifest.data() || {};
+      if(existing.sourceSha256 !== archive.manifest.sourceSha256 || existing.key !== archive.manifest.key || existing.uid !== syncUser.uid) throw new legacyArchiveService.LegacyArchiveError('Collision d’archive déterministe.', 'archive-collision');
+      for(let index=0; index<archive.manifest.chunkCount; index+=1){
+        const chunkRef = firebaseFns.doc(db, 'coachpulse_legacy_archives', syncUser.uid, 'manifests', archive.manifest.archiveId, 'chunks', String(index).padStart(3, '0'));
+        const chunkSnap = await transaction.get(chunkRef);
+        if(!chunkSnap.exists()) throw new legacyArchiveService.LegacyArchiveError('Archive préexistante incomplète.', 'chunk-missing');
+        existingChunks.push(chunkSnap.data());
+      }
+      await legacyArchiveService.restoreArchive(existing, existingChunks, {uid:syncUser.uid,key:archive.manifest.key});
+    }
+    archiveDocuments.push({archive,manifestRef,existingManifest});
+  }
+  // Phase B: create only missing immutable archives; the caller then updates the common base.
+  for(const {archive,manifestRef,existingManifest} of archiveDocuments){
+    if(existingManifest.exists()) continue;
+    transaction.set(manifestRef, {...archive.manifest, createdAtIso:new Date().toISOString(), createdByClient:CLIENT_ID});
+    archive.chunks.forEach(chunk => transaction.set(firebaseFns.doc(db, 'coachpulse_legacy_archives', syncUser.uid, 'manifests', archive.manifest.archiveId, 'chunks', String(chunk.index).padStart(3, '0')), {...chunk,archiveId:archive.manifest.archiveId,uid:syncUser.uid,formatVersion:archive.manifest.formatVersion,immutable:true}));
+  }
+  return {payload:nextPayload, archiveRefs, archivedKeys:archives.map(archive => archive.manifest.key)};
+}
+async function loadLegacyArchiveForExport(key, archiveId){
+  if(!currentUser || !db) throw new Error('Connexion requise.');
+  if(!legacyArchiveService.ALLOWED_KEYS.includes(key)) throw new Error('Clé d’archive non autorisée.');
+  const manifestRef = firebaseFns.doc(db, 'coachpulse_legacy_archives', currentUser.uid, 'manifests', archiveId);
+  const manifestSnap = await firebaseFns.getDocFromServer(manifestRef);
+  if(!manifestSnap.exists()) throw new Error('Archive introuvable.');
+  const chunksSnap = await firebaseFns.getDocs(firebaseFns.query(firebaseFns.collection(db, 'coachpulse_legacy_archives', currentUser.uid, 'manifests', archiveId, 'chunks'), firebaseFns.orderBy('index','asc')));
+  const manifest = manifestSnap.data(), chunks = chunksSnap.docs.map(docSnap => docSnap.data());
+  const value = await legacyArchiveService.restoreArchive(manifest, chunks, {uid:currentUser.uid,key});
+  return {manifest,chunks,value,exportJson:legacyArchiveService.exportArchive(manifest,chunks)};
 }
 function countLocalDataItems(){
   return storage.keys().filter(key => key.startsWith('coachpulse:')).length;
@@ -2003,7 +2071,7 @@ function normalizeProfileTechnicalRows(rows=[]){
   });
 }
 function localTechnicalTestsForProfile(aliases=[]){
-  return normalizeProfileTechnicalRows(rowsMatchingProfileAliases(parseStoredJson('coachStatsV13Rows', []), aliases));
+  return normalizeProfileTechnicalRows(rowsMatchingProfileAliases(parseStoredJson('coachStatsV13Rows', []).filter(row => row?.deleted !== true), aliases));
 }
 let technicalTestsSeedRowsCache = null;
 async function seedTechnicalTestsForProfile(aliases=[]){
@@ -4633,10 +4701,12 @@ function saveLocalAthleticPayload(payload){
   return setLocalStorageWithQuotaRecovery('coachpulse:athleticTests', JSON.stringify(Array.isArray(payload) ? payload : []));
 }
 function localTechnicalPayload(){
-  return parseStoredJson('coachStatsV13Rows', []);
+  return parseStoredJson('coachStatsV13Rows', []).filter(row => row?.deleted !== true);
 }
 function saveLocalTechnicalPayload(payload){
-  return setLocalStorageWithQuotaRecovery('coachStatsV13Rows', JSON.stringify(Array.isArray(payload) ? payload : []));
+  const stored = setLocalStorageWithQuotaRecovery('coachStatsV13Rows', JSON.stringify(Array.isArray(payload) ? payload : []));
+  if(stored === false) throw new Error('Sauvegarde locale des tests techniques impossible. Les données cloud n’ont pas été modifiées.');
+  return stored;
 }
 function athleticRowStorageId(row={}, fallback=''){
   return String(row.physicalTestId || row.testId || row.id || fallback || '').trim();
@@ -5785,7 +5855,7 @@ function normalizeTechnicalRows(rawRows=[], players=[]){
   const service = playersService();
   const lookup = athleticPlayerLookup(players);
   const grouped = new Map();
-  rawRows.forEach((raw, idx) => {
+  rawRows.filter(raw => raw?.deleted !== true).forEach((raw, idx) => {
     const tests = technicalTestsFromRow(raw);
     if(!Object.keys(tests).length) return;
     const date = normalizeAthleticDate(athleticDateValue(raw));
@@ -5856,6 +5926,486 @@ function normalizeTechnicalRows(rawRows=[], players=[]){
   });
   return [...grouped.values()].sort((a,b) => String(a.date || '').localeCompare(String(b.date || '')));
 }
+function normalizeTechnicalRowsForReconciliation(rawRows=[], players=[]){
+  return rawRows.filter(raw => raw?.deleted !== true).flatMap((raw, index) => {
+    const normalized = normalizeTechnicalRows([raw], players);
+    return normalized.map(row => ({
+      ...row,
+      reconciliationSourceId:technicalRowStorageId(raw, `legacy-row-${index}`)
+    }));
+  });
+}
+function technicalReconciliationFingerprint(row={}){
+  const tests = Object.fromEntries(Object.entries(row.tests || {}).filter(([, value]) => value !== '' && value != null).sort(([left], [right]) => left.localeCompare(right)));
+  return JSON.stringify({
+    playerId:String(row.playerId || row.joueuse || '').trim(),
+    date:String(row.date || '').trim(),
+    season:String(row.season || row.saison || '').trim(),
+    teamId:String(row.teamId || '').trim(),
+    teamIds:[...(row.teamIds || [])].map(String).sort(),
+    playerName:String(row.playerName || row.playerSnapshot?.displayName || '').trim(),
+    categorie:String(row.categorie || '').trim(),
+    subCategory:String(row.subCategory || row.sousCategorie || '').trim(),
+    testType:String(row.testType || '').trim(),
+    tests,
+    objectifs:technicalStableValue(row.objectifs || {}),
+    comment:String(row.comment || row.commentaire || row.note || '').trim(),
+    playerSnapshot:technicalStableValue({
+      foot:row.playerSnapshot?.foot || row.foot || row.pied || '',
+      nationalite:row.playerSnapshot?.nationalite || row.nationalite || row.nationality || '',
+      categorie:row.playerSnapshot?.categorie || '',
+      subCategory:row.playerSnapshot?.subCategory || row.playerSnapshot?.sousCategorie || ''
+    }),
+    finalized:row.finalized !== false,
+    status:String(row.status || '').trim()
+  });
+}
+function technicalStableValue(value){
+  if(Array.isArray(value)) return value.map(technicalStableValue);
+  if(value && typeof value === 'object') return Object.fromEntries(Object.keys(value).sort().map(key => [key, technicalStableValue(value[key])]));
+  return value;
+}
+function technicalDeduplicateCrossSource(legacyRows=[], localRows=[]){
+  const remainingLegacyCopies = new Map();
+  legacyRows.forEach(row => {
+    const fingerprint = JSON.stringify(technicalStableValue(row));
+    remainingLegacyCopies.set(fingerprint, (remainingLegacyCopies.get(fingerprint) || 0) + 1);
+  });
+  const uniqueLocal = localRows.filter(row => {
+    const fingerprint = JSON.stringify(technicalStableValue(row));
+    const remaining = remainingLegacyCopies.get(fingerprint) || 0;
+    if(!remaining) return true;
+    remainingLegacyCopies.set(fingerprint, remaining - 1);
+    return false;
+  });
+  return [...legacyRows, ...uniqueLocal];
+}
+function technicalLegacyValueUnchanged(latestItems={}, reconciliation={}){
+  if(reconciliation.confirmed !== true) return true;
+  if(!Object.prototype.hasOwnProperty.call(latestItems, 'coachStatsV13Rows')) return false;
+  return JSON.stringify(technicalStableValue(latestItems.coachStatsV13Rows))
+    === JSON.stringify(technicalStableValue(reconciliation.originalLegacyValue));
+}
+function technicalRowsWithoutTombstones(rows=[], deletedIds=[]){
+  const deleted = new Set(deletedIds);
+  return rows.filter(row => row?.deleted !== true && !deleted.has(technicalRowStorageId(row)));
+}
+const LEGACY_PRESENCE_TOP_LEVEL_KEYS = new Set(['sessions']);
+const LEGACY_PRESENCE_SESSION_KEYS = new Set([
+  'id','sessionId','date','start','startTime','end','endTime','duration','type','theme','title',
+  'categories','category','categorie','team','teamId','teamIds','source','entries','comment','comments','note',
+  'metadata','meta','procedure','sessionProcedure','createdAt','createdAtIso','updatedAt','updatedAtIso'
+]);
+const LEGACY_PRESENCE_ENTRY_KEYS = new Set([
+  'code','status','minutes','duration','note','comment','attendanceId','playerId','playerName','joueuse',
+  'teamId','teamIds','playerSnapshot','createdAt','createdAtIso','updatedAt','updatedAtIso','metadata','meta'
+]);
+function presenceReconciliationError(reason, id='presence-reconciliation', message='Réconciliation Présences insuffisante. La copie legacy est conservée.'){
+  const error = new Error(message);
+  error.name = 'PresenceReconciliationError';
+  error.unresolved = [{id, reason}];
+  return error;
+}
+function presenceStableValue(value){
+  if(Array.isArray(value)) return value.map(presenceStableValue);
+  if(value && typeof value === 'object') return Object.fromEntries(Object.keys(value).sort().map(key => [key, presenceStableValue(value[key])]));
+  return value;
+}
+function presenceLegacyValueUnchanged(latestItems={}, reconciliation={}){
+  if(reconciliation.confirmed !== true) return true;
+  if(!Object.prototype.hasOwnProperty.call(latestItems, 'presenceSeanceV3_6_Excel')) return false;
+  return JSON.stringify(presenceStableValue(latestItems.presenceSeanceV3_6_Excel))
+    === JSON.stringify(presenceStableValue(reconciliation.originalLegacyValue));
+}
+function presenceUnsupportedKeys(value={}, allowedKeys=new Set()){
+  if(!value || typeof value !== 'object' || Array.isArray(value)) return ['unexpected-type'];
+  return Object.keys(value).filter(key => !allowedKeys.has(key));
+}
+function presenceLegacySessionId(session={}){
+  return String(session.sessionId || session.id || stableFirestoreId('session', session.date, session.type, session.theme)).trim();
+}
+function presenceNormalizedStatus(value=''){
+  const raw = String(value || '').trim();
+  const ui = presenceUiStatusFromCode(raw);
+  return String(ui || raw).trim();
+}
+function presenceOwn(value={}, key=''){
+  return Object.prototype.hasOwnProperty.call(value || {}, key);
+}
+function presenceTimestampValue(value){
+  if(value == null || value === '') return value;
+  const date = typeof value?.toDate === 'function' ? value.toDate() : value instanceof Date ? value : new Date(value);
+  return Number.isNaN(date?.getTime?.()) ? presenceStableValue(value) : date.toISOString();
+}
+function presenceComparableValue(value, kind='exact'){
+  if(kind === 'timestamp') return presenceTimestampValue(value);
+  if(kind === 'number'){
+    if(typeof value === 'number') return Number.isFinite(value) ? value : presenceStableValue(value);
+    if(typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) return Number(value);
+    return presenceStableValue(value);
+  }
+  if(kind === 'status') return presenceNormalizedStatus(value);
+  if(kind === 'string') return String(value ?? '').trim();
+  return presenceStableValue(value);
+}
+function presencePropertyPreserved(legacy={}, cloud={}, key='', targets=[key], kind='exact'){
+  if(!presenceOwn(legacy, key)) return true;
+  const expected = JSON.stringify(presenceComparableValue(legacy[key], kind));
+  const target = targets.find(candidate => presenceOwn(cloud, candidate));
+  return Boolean(target) && JSON.stringify(presenceComparableValue(cloud[target], kind)) === expected;
+}
+const PRESENCE_SESSION_PROPERTY_PROOF = Object.freeze({
+  id:{targets:['id','sessionId'], kind:'string'}, sessionId:{targets:['sessionId','id'], kind:'string'}, date:{kind:'string'},
+  start:{targets:['startTime','start'], kind:'string'}, startTime:{targets:['startTime','start'], kind:'string'},
+  end:{targets:['endTime','end'], kind:'string'}, endTime:{targets:['endTime','end'], kind:'string'}, duration:{kind:'number'},
+  type:{kind:'string'}, theme:{targets:['theme','title'], kind:'string'}, title:{targets:['title','theme'], kind:'string'},
+  categories:{targets:['categories']}, category:{targets:['category','categories']}, categorie:{targets:['categorie','categories']},
+  team:{kind:'string'}, teamId:{kind:'string'}, teamIds:{}, source:{kind:'string'},
+  comment:{targets:['comment','comments','note'], kind:'string'}, comments:{targets:['comments','comment','note'], kind:'string'}, note:{targets:['note','comment','comments'], kind:'string'},
+  metadata:{targets:['metadata','meta']}, meta:{targets:['meta','metadata']},
+  procedure:{targets:['procedure','sessionProcedure']}, sessionProcedure:{targets:['sessionProcedure','procedure']},
+  createdAt:{targets:['createdAt','createdAtIso'], kind:'timestamp'}, createdAtIso:{targets:['createdAtIso','createdAt'], kind:'timestamp'},
+  updatedAt:{targets:['updatedAt','updatedAtIso'], kind:'timestamp'}, updatedAtIso:{targets:['updatedAtIso','updatedAt'], kind:'timestamp'}
+});
+const PRESENCE_ENTRY_PROPERTY_PROOF = Object.freeze({
+  code:{targets:['status','code'], kind:'status'}, status:{targets:['status','code'], kind:'status'},
+  minutes:{targets:['minutes','duration'], kind:'number'}, duration:{targets:['duration','minutes'], kind:'number'},
+  note:{targets:['comment','note'], kind:'string'}, comment:{targets:['comment','note'], kind:'string'},
+  attendanceId:{targets:['attendanceId','id'], kind:'string'}, playerId:{kind:'string'},
+  playerName:{targets:['playerName','joueuse'], kind:'string'}, joueuse:{targets:['joueuse','playerName'], kind:'string'},
+  teamId:{kind:'string'}, teamIds:{}, playerSnapshot:{},
+  createdAt:{targets:['createdAt','createdAtIso'], kind:'timestamp'}, createdAtIso:{targets:['createdAtIso','createdAt'], kind:'timestamp'},
+  updatedAt:{targets:['updatedAt','updatedAtIso'], kind:'timestamp'}, updatedAtIso:{targets:['updatedAtIso','updatedAt'], kind:'timestamp'},
+  metadata:{targets:['metadata','meta']}, meta:{targets:['meta','metadata']}
+});
+function presencePropertiesPreserved(legacy={}, cloud={}, proof={}){
+  return Object.entries(proof).every(([key, rule]) => presencePropertyPreserved(legacy, cloud, key, rule.targets || [key], rule.kind));
+}
+function presenceProofFingerprint(value={}, proof={}, extraKeys=[]){
+  const kinds = new Map();
+  Object.entries(proof).forEach(([key, rule]) => {
+    [key, ...(rule.targets || [key])].forEach(target => {
+      if(!kinds.has(target)) kinds.set(target, rule.kind || 'exact');
+    });
+  });
+  extraKeys.forEach(key => { if(!kinds.has(key)) kinds.set(key, 'string'); });
+  return Object.fromEntries([...kinds].sort(([a], [b]) => a.localeCompare(b)).map(([key, kind]) => [key, {
+    present:presenceOwn(value, key),
+    value:presenceOwn(value, key) ? presenceComparableValue(value[key], kind) : null
+  }]));
+}
+function presenceSessionFingerprint(session={}){
+  return JSON.stringify(presenceStableValue(presenceProofFingerprint(session, PRESENCE_SESSION_PROPERTY_PROOF)));
+}
+function presenceAttendanceFingerprint(row={}){
+  return JSON.stringify(presenceStableValue(presenceProofFingerprint(row, PRESENCE_ENTRY_PROPERTY_PROOF, ['sessionId'])));
+}
+function presenceDeletionFingerprint(row={}){
+  return JSON.stringify(presenceStableValue({
+    sessionId:String(row.sessionId || '').trim(),
+    date:String(row.date || '').trim(),
+    source:String(row.source || '').trim(),
+    deletedBy:String(row.deletedBy || '').trim(),
+    deletedAtIso:String(row.deletedAtIso || row.deletedAt || '').trim()
+  }));
+}
+function presenceLegacyRows(legacy={}){
+  const unsupportedTopLevel = presenceUnsupportedKeys(legacy, LEGACY_PRESENCE_TOP_LEVEL_KEYS);
+  if(unsupportedTopLevel.length) throw presenceReconciliationError('unsupported-property', `legacy.${unsupportedTopLevel[0]}`);
+  if(!Array.isArray(legacy.sessions)) throw presenceReconciliationError('unexpected-type', 'legacy.sessions');
+  const sessions = [];
+  const attendance = [];
+  legacy.sessions.forEach((rawSession, sessionIndex) => {
+    const unsupportedSession = presenceUnsupportedKeys(rawSession, LEGACY_PRESENCE_SESSION_KEYS);
+    if(unsupportedSession.length) throw presenceReconciliationError('unsupported-property', `session-${sessionIndex}.${unsupportedSession[0]}`);
+    if(!rawSession.entries || typeof rawSession.entries !== 'object' || Array.isArray(rawSession.entries)){
+      throw presenceReconciliationError('unexpected-type', `session-${sessionIndex}.entries`);
+    }
+    const sessionId = presenceLegacySessionId(rawSession);
+    if(!sessionId || !String(rawSession.date || '').trim()) throw presenceReconciliationError('missing-identity', `session-${sessionIndex}`);
+    sessions.push({...rawSession, sessionId});
+    Object.entries(rawSession.entries).forEach(([entryKey, rawEntry]) => {
+      if(!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) throw presenceReconciliationError('unexpected-type', `${sessionId}.entries.${entryKey}`);
+      const unsupportedEntry = presenceUnsupportedKeys(rawEntry, LEGACY_PRESENCE_ENTRY_KEYS);
+      if(unsupportedEntry.length) throw presenceReconciliationError('unsupported-property', `${sessionId}.entries.${entryKey}.${unsupportedEntry[0]}`);
+      const playerId = String(rawEntry.playerId || entryKey || '').trim();
+      if(!playerId || !presenceNormalizedStatus(rawEntry.status || rawEntry.code)) throw presenceReconciliationError('missing-identity', `${sessionId}.entries.${entryKey}`);
+      attendance.push({...rawEntry, sessionId, playerId});
+    });
+  });
+  return {sessions, attendance};
+}
+function presenceReconciliationPlan(legacyRows={}, cloudRows={}, deletionLogs=[]){
+  const sessionsById = new Map();
+  (cloudRows.sessions || []).forEach(row => {
+    const id = String(row.sessionId || row.id || '').trim();
+    if(!sessionsById.has(id)) sessionsById.set(id, []);
+    sessionsById.get(id).push(row);
+  });
+  const attendanceByPair = new Map();
+  (cloudRows.attendance || []).forEach(row => {
+    const pair = `${String(row.sessionId || '').trim()}::${String(row.playerId || '').trim()}`;
+    if(!attendanceByPair.has(pair)) attendanceByPair.set(pair, []);
+    attendanceByPair.get(pair).push(row);
+  });
+  const deletionBySessionId = new Map();
+  deletionLogs.forEach(row => {
+    const id = String(row.sessionId || '').trim();
+    if(!deletionBySessionId.has(id)) deletionBySessionId.set(id, []);
+    deletionBySessionId.get(id).push(row);
+  });
+  const unresolved = [];
+  const deletedSessionIds = new Set();
+  const transactionEvidence = [];
+  legacyRows.sessions.forEach(session => {
+    const id = session.sessionId;
+    const candidates = sessionsById.get(id) || [];
+    if(candidates.length === 1){
+      if(!presencePropertiesPreserved(session, candidates[0], PRESENCE_SESSION_PROPERTY_PROOF)) unresolved.push({id, reason:'session-conflict'});
+      else transactionEvidence.push({collection:'sessions', id:String(candidates[0].id || candidates[0].sessionId || ''), fingerprint:presenceSessionFingerprint(candidates[0])});
+      return;
+    }
+    if(candidates.length > 1){ unresolved.push({id, reason:'ambiguous-session'}); return; }
+    const deletions = deletionBySessionId.get(id) || [];
+    const valid = deletions.filter(log => String(log.source || '') === 'Présences'
+      && String(log.deletedBy || '').trim() && String(log.deletedAtIso || log.deletedAt || '').trim()
+      && String(log.date || '').trim() === String(session.date || '').trim());
+    if(valid.length !== 1) unresolved.push({id, reason:valid.length > 1 ? 'ambiguous-deletion' : 'unconfirmed-deletion'});
+    else {
+      deletedSessionIds.add(id);
+      transactionEvidence.push({collection:'presenceDeletionLogs', id:String(valid[0].id || valid[0].sessionId || ''), fingerprint:presenceDeletionFingerprint(valid[0])});
+    }
+  });
+  legacyRows.attendance.forEach(row => {
+    if(deletedSessionIds.has(row.sessionId)) return;
+    const pair = `${row.sessionId}::${row.playerId}`;
+    const candidates = attendanceByPair.get(pair) || [];
+    if(candidates.length !== 1){ unresolved.push({id:pair, reason:candidates.length ? 'ambiguous-attendance' : 'missing-attendance'}); return; }
+    if(!presencePropertiesPreserved(row, candidates[0], PRESENCE_ENTRY_PROPERTY_PROOF)) unresolved.push({id:pair, reason:'attendance-conflict'});
+    else transactionEvidence.push({collection:'attendance', id:String(candidates[0].id || candidates[0].attendanceId || ''), fingerprint:presenceAttendanceFingerprint(candidates[0])});
+  });
+  if(transactionEvidence.some(item => !item.id)) unresolved.push({id:'transaction-evidence', reason:'missing-document-id'});
+  return {confirmed:unresolved.length === 0, unresolved, deletedSessionIds:[...deletedSessionIds], transactionEvidence};
+}
+async function assertPresenceReconciliationCurrent(transaction, reconciliation={}){
+  if(reconciliation.confirmed !== true) return;
+  for(const evidence of reconciliation.transactionEvidence || []){
+    const snap = await transaction.get(firebaseFns.doc(db, evidence.collection, evidence.id));
+    if(!snap.exists()) throw presenceReconciliationError('concurrent-change', `${evidence.collection}/${evidence.id}`);
+    const row = {id:snap.id, ...snap.data()};
+    const fingerprint = evidence.collection === 'sessions'
+      ? presenceSessionFingerprint(row)
+      : evidence.collection === 'attendance'
+        ? presenceAttendanceFingerprint(row)
+        : presenceDeletionFingerprint(row);
+    if(fingerprint !== evidence.fingerprint) throw presenceReconciliationError('concurrent-change', `${evidence.collection}/${evidence.id}`);
+  }
+}
+async function presenceLocalReconciliationProof(){
+  if(storage.isPendingSync()) throw presenceReconciliationError('pending-local-sync', 'coachpulse:pendingSync');
+  let frameWindow;
+  try{ frameWindow = frame?.contentWindow; }catch(_error){ throw presenceReconciliationError('iframe-inaccessible', 'presence-frame'); }
+  if(!frameWindow || typeof frameWindow.CoachPulsePresenceReconciliationState !== 'function'){
+    throw presenceReconciliationError('local-state-unavailable', 'CoachPulsePresenceReconciliationState');
+  }
+  let frameState;
+  try{ frameState = frameWindow.CoachPulsePresenceReconciliationState(); }catch(_error){ throw presenceReconciliationError('local-state-unavailable', 'CoachPulsePresenceReconciliationState'); }
+  if(!frameState || !Number.isSafeInteger(frameState.revision) || !frameState.contextRevision){
+    throw presenceReconciliationError('local-state-incomplete', 'CoachPulsePresenceReconciliationState');
+  }
+  if(frameState.pendingLocalSave || frameState.pendingCloudWrites || frameState.pendingCloudTimers){
+    throw presenceReconciliationError('pending-local-write', 'presence-write-queue');
+  }
+  if(typeof storage.getDurableJson !== 'function') throw presenceReconciliationError('indexeddb-read-unavailable', 'coachpulse:presenceEvents:v1');
+  const durable = await storage.getDurableJson('coachpulse:presenceEvents:v1', []);
+  if(durable.indexedDbReadComplete !== true) throw presenceReconciliationError('indexeddb-read-incomplete', 'coachpulse:presenceEvents:v1');
+  const events = Array.isArray(durable.value) ? durable.value : null;
+  if(!events) throw presenceReconciliationError('unexpected-type', 'coachpulse:presenceEvents:v1');
+  if(events.some(event => presenceEventsService()?.isPendingEvent?.(event) !== false)) throw presenceReconciliationError('pending-local-presence', 'coachpulse:presenceEvents:v1');
+  const pendingBackup = storage.getJson('coachpulse:presenceEvents:pendingBackup:v1', []);
+  if(Array.isArray(pendingBackup) && pendingBackup.length) throw presenceReconciliationError('pending-local-backup', 'coachpulse:presenceEvents:pendingBackup:v1');
+  return {complete:true, source:durable.source, revision:durable.revision, frameWindow, frameRevision:frameState.revision, contextRevision:String(frameState.contextRevision)};
+}
+async function assertPresenceLocalReconciliationCurrent(expected={}){
+  const current = await presenceLocalReconciliationProof();
+  if(current.frameWindow !== expected.frameWindow || current.frameRevision !== expected.frameRevision
+    || current.contextRevision !== expected.contextRevision || current.revision !== expected.revision){
+    throw presenceReconciliationError('concurrent-local-change', 'presence-local-state');
+  }
+}
+async function presenceServerReconciliationProof(attempt={}){
+  if(typeof firebaseFns.getDocsFromServer !== 'function') throw presenceReconciliationError('server-read-unavailable', 'firestore');
+  if(!presenceSettingsAdminAllowed() && !canAccessAllPlayersForModule('presences')) throw presenceReconciliationError('incomplete-scope', 'presences-scope');
+  const readCollection = async name => {
+    const snap = await firebaseFns.getDocsFromServer(firebaseFns.collection(db, name));
+    if(snap.metadata?.fromCache === true || snap.metadata?.hasPendingWrites === true) throw presenceReconciliationError('incomplete-server-read', name);
+    const rows = [];
+    snap.forEach(docSnap => {
+      if(docSnap.metadata?.fromCache === true || docSnap.metadata?.hasPendingWrites === true) throw presenceReconciliationError('incomplete-server-read', `${name}/${docSnap.id}`);
+      rows.push({id:docSnap.id, ...docSnap.data()});
+    });
+    return rows;
+  };
+  const [sessions, attendance, deletionLogs] = await Promise.all([
+    readCollection('sessions'), readCollection('attendance'), readCollection('presenceDeletionLogs')
+  ]);
+  return {uid:String(currentUser?.uid || ''), scope:String(attempt.scope || ''), attempt:attempt.token, complete:true, serverConfirmed:true, hasPendingWrites:false, sessions, attendance, deletionLogs};
+}
+async function reconcileLegacyPresence(existingItems={}, attempt={}){
+  if(!Object.prototype.hasOwnProperty.call(existingItems || {}, 'presenceSeanceV3_6_Excel')) return {confirmed:false, skipped:true, reason:'legacy-absent'};
+  const originalLegacyValue = existingItems.presenceSeanceV3_6_Excel;
+  let legacy = originalLegacyValue;
+  if(typeof legacy === 'string'){
+    try{ legacy = JSON.parse(legacy); }
+    catch(_error){ throw presenceReconciliationError('invalid-json', 'legacy-json'); }
+  }
+  const legacyRows = presenceLegacyRows(legacy);
+  const localProof = await presenceLocalReconciliationProof();
+  const proof = await presenceServerReconciliationProof(attempt);
+  const expectedUid = String(attempt.uid || currentUser?.uid || '');
+  if(!proof.complete || !proof.serverConfirmed || proof.hasPendingWrites || proof.uid !== expectedUid
+    || proof.scope !== String(attempt.scope || '') || proof.attempt !== attempt.token || String(currentUser?.uid || '') !== expectedUid){
+    throw presenceReconciliationError('incomplete-server-read', 'firestore');
+  }
+  const plan = presenceReconciliationPlan(legacyRows, {sessions:proof.sessions, attendance:proof.attendance}, proof.deletionLogs);
+  if(!plan.confirmed){
+    const error = presenceReconciliationError('unresolved', 'presence-reconciliation', `Réconciliation Présences incomplète (${plan.unresolved.length} élément(s)). La copie legacy est conservée.`);
+    error.unresolved = plan.unresolved;
+    throw error;
+  }
+  return {confirmed:true, totalSessions:legacyRows.sessions.length, totalAttendance:legacyRows.attendance.length, deletedSessionIds:plan.deletedSessionIds, transactionEvidence:plan.transactionEvidence, unresolved:[], originalLegacyValue, uid:proof.uid, scope:proof.scope, localProof};
+}
+function technicalSettledReadSummary(primaryResults=[], fallbackResults=[]){
+  const failures = [...primaryResults, ...fallbackResults].filter(result => result.status === 'rejected');
+  const rows = [...primaryResults, ...fallbackResults].flatMap(result => result.status === 'fulfilled' ? result.value : []);
+  return {rows, complete:failures.length === 0, error:failures[0]?.reason || null};
+}
+function technicalLegacyReconciliationPlan(legacyRows=[], cloudRows=[], deletedIds=[]){
+  const cloudById = new Map();
+  cloudRows.forEach(row => {
+    const id = row.reconciliationSourceId || technicalRowStorageId(row);
+    if(!cloudById.has(id)) cloudById.set(id, []);
+    cloudById.get(id).push(technicalReconciliationFingerprint(row));
+  });
+  const deleted = new Set(deletedIds);
+  const unresolved = [];
+  legacyRows.forEach(row => {
+    const id = row.reconciliationSourceId || technicalRowStorageId(row);
+    if(deleted.has(id)) return;
+    const candidates = cloudById.get(id);
+    if(!candidates?.length) unresolved.push({id:id || 'unknown', reason:'legacy-only'});
+    else {
+      const fingerprint = technicalReconciliationFingerprint(row);
+      const matchIndex = candidates.indexOf(fingerprint);
+      if(matchIndex < 0) unresolved.push({id, reason:'conflict'});
+      else candidates.splice(matchIndex, 1);
+    }
+  });
+  return {confirmed:unresolved.length === 0, total:legacyRows.length, unresolved};
+}
+function protectedTechnicalLegacyRow(row={}){
+  const explicitId = row.technicalTestId || row.testId || row.id || row.reconciliationSourceId;
+  const date = String(row.date || row.testDate || '').trim();
+  return !explicitId && /^(?:2026-06-08|08[\/.\-]06[\/.\-]2026)$/.test(date);
+}
+async function reconcileLegacyTechnicalTests(existingItems={}, attempt={}){
+  if(!Object.prototype.hasOwnProperty.call(existingItems || {}, 'coachStatsV13Rows')) return {confirmed:false, skipped:true, reason:'legacy-absent'};
+  const originalLegacyValue = existingItems.coachStatsV13Rows;
+  let legacyRaw = originalLegacyValue;
+  if(typeof legacyRaw === 'string'){
+    try{ legacyRaw = JSON.parse(legacyRaw); }
+    catch(_error){
+      const error = new Error('JSON legacy invalide. La copie originale est conservée.');
+      error.name = 'TechnicalTestsReconciliationError';
+      error.unresolved = [{id:'legacy-json', reason:'invalid-json'}];
+      throw error;
+    }
+  }
+  if(!Array.isArray(legacyRaw)){
+    const error = new Error('Format legacy inattendu. La copie originale est conservée.');
+    error.name = 'TechnicalTestsReconciliationError';
+    error.unresolved = [{id:'legacy-json', reason:'unexpected-type'}];
+    throw error;
+  }
+  if(legacyRaw.some(protectedTechnicalLegacyRow)){
+    const error = new Error('La ligne technique sans ID du 08/06/2026 reste protégée dans le snapshot legacy.');
+    error.name = 'TechnicalTestsReconciliationError';
+    error.unresolved = [{id:'technical-2026-06-08-without-id', reason:'protected-idless-row'}];
+    throw error;
+  }
+  const localRaw = localTechnicalPayload();
+  const candidatesRaw = technicalDeduplicateCrossSource(legacyRaw, localRaw);
+  if(!candidatesRaw.length){
+    return {confirmed:true, total:0, unresolved:[], originalLegacyValue};
+  }
+  let proof = null;
+  await technicalListData({season:'all', forceRefresh:true, reconciliationAttempt:attempt.token, reconciliationProof:result => { proof = result; }});
+  const expectedUid = String(attempt.uid || currentUser?.uid || '');
+  const expectedScope = String(attempt.scope || technicalAccessScopeKey());
+  if(!proof || proof.complete !== true || proof.serverConfirmed !== true || proof.hasPendingWrites === true
+    || proof.uid !== expectedUid || proof.scope !== expectedScope || proof.attempt !== attempt.token || currentUser?.uid !== expectedUid){
+    const error = new Error('Lecture Firestore incomplète. La copie legacy est conservée.');
+    error.name = 'TechnicalTestsReconciliationError';
+    error.unresolved = [{id:'firestore-read', reason:'incomplete-read'}];
+    throw error;
+  }
+  const players = await listPlayers({season:'all', includeArchived:true, moduleId:'tests'});
+  const legacyCandidates = candidatesRaw.filter(row => row?.deleted !== true);
+  const legacyRows = normalizeTechnicalRowsForReconciliation(legacyCandidates, players);
+  if(legacyRows.length !== legacyCandidates.length){
+    const error = new Error('Certaines lignes legacy ne peuvent pas être normalisées sans perte. La copie legacy est conservée.');
+    error.name = 'TechnicalTestsReconciliationError';
+    error.unresolved = [{id:'legacy-normalization', reason:'unprovable-row'}];
+    throw error;
+  }
+  const unresolved = [];
+  unresolved.push(...technicalLegacyReconciliationPlan(legacyRows, proof.rows, proof.deletedIds).unresolved);
+  if(unresolved.length){
+    const error = new Error(`Réconciliation des tests techniques incomplète (${unresolved.length} élément(s)). La copie legacy est conservée.`);
+    error.name = 'TechnicalTestsReconciliationError';
+    error.unresolved = unresolved;
+    throw error;
+  }
+  return {confirmed:true, total:legacyRows.length, unresolved:[], originalLegacyValue, uid:proof.uid, scope:proof.scope};
+}
+const LEGACY_COMMON_BASE_RECONCILERS = Object.freeze({
+  presenceSeanceV3_6_Excel:reconcileLegacyPresence,
+  coachStatsV13Rows:reconcileLegacyTechnicalTests
+});
+const LEGACY_COMMON_BASE_PROTECTED_KEYS = Object.freeze([
+  'coachStatsV170',
+  'coachpulse:athleticTests',
+  'coachpulse:technicalPlayerFootHints'
+]);
+async function reconcileLegacyCommonBaseItems(existingItems={}, attempt={}){
+  const removableLegacyKeys = new Set();
+  const decisions = {};
+  for(const [key, reconciler] of Object.entries(LEGACY_COMMON_BASE_RECONCILERS)){
+    if(!Object.prototype.hasOwnProperty.call(existingItems || {}, key)){
+      decisions[key] = {confirmed:false, skipped:true, reason:'legacy-absent'};
+      continue;
+    }
+    try{
+      const result = await reconciler(existingItems, attempt);
+      decisions[key] = result;
+      // Presence writes can still start after the last local proof and before the
+      // Firestore commit. Keep this legacy copy until that whole interval is
+      // coordinated without making user input wait on a remote transaction.
+      if(result?.confirmed === true && key !== 'presenceSeanceV3_6_Excel') removableLegacyKeys.add(key);
+    }catch(error){
+      decisions[key] = {confirmed:false, error, unresolved:error?.unresolved || []};
+    }
+  }
+  LEGACY_COMMON_BASE_PROTECTED_KEYS.forEach(key => {
+    if(Object.prototype.hasOwnProperty.call(existingItems || {}, key)){
+      decisions[key] = {confirmed:false, reason:'no-qualified-conservation-proof'};
+    }
+  });
+  return {removableLegacyKeys, decisions};
+}
+function technicalAccessScopeKey(){
+  return isAdmin() || canAccessAllPlayersForModule('tests') ? 'all' : getAuthorizedTeamIds().slice().sort().join(',');
+}
 async function technicalListData(filters={}){
   return measureAsync('technicalListData', async () => {
     if(!guardTechnical('read')){
@@ -5863,7 +6413,7 @@ async function technicalListData(filters={}){
       return [];
     }
     const now = Date.now();
-    const cacheKey = [currentUser?.uid || 'anonymous', isAdmin() || canAccessAllPlayersForModule('tests') ? 'all' : getAuthorizedTeamIds().slice().sort().join(',')].join(':');
+    const cacheKey = [currentUser?.uid || 'anonymous', technicalAccessScopeKey()].join(':');
     const filterRows = rows => rows.filter(row =>
       (!filters.playerId || row.playerId === filters.playerId)
       && (!filters.season || filters.season === 'all' || row.season === filters.season || row.saison === filters.season)
@@ -5882,15 +6432,28 @@ async function technicalListData(filters={}){
       const id = technicalRowStorageId(row, stableFirestoreId('technicalLocal', row.playerId || row.joueuse || row.playerName || idx, row.date || '', row.saison || row.season || ''));
       if(id) rawById.set(id, {...row, id, testId:row.testId || id, technicalTestId:row.technicalTestId || row.testId || id});
     });
+    const reconciliationMode = typeof filters.reconciliationProof === 'function';
     if(db && currentUser){
+      const readMetadata = {fromCache:false, hasPendingWrites:false};
       const docsFromSnap = snap => {
         const rows = [];
-        snap.forEach(docSnap => rows.push({id:docSnap.id, technicalTestId:docSnap.id, testId:docSnap.id, ...docSnap.data(), syncPending:false}));
+        readMetadata.fromCache = readMetadata.fromCache || snap.metadata?.fromCache === true;
+        readMetadata.hasPendingWrites = readMetadata.hasPendingWrites || snap.metadata?.hasPendingWrites === true;
+        snap.forEach(docSnap => {
+          readMetadata.fromCache = readMetadata.fromCache || docSnap.metadata?.fromCache === true;
+          readMetadata.hasPendingWrites = readMetadata.hasPendingWrites || docSnap.metadata?.hasPendingWrites === true;
+          rows.push({id:docSnap.id, technicalTestId:docSnap.id, testId:docSnap.id, ...docSnap.data(), syncPending:false});
+        });
         return rows;
+      };
+      const getTechnicalDocs = queryRef => {
+        if(!reconciliationMode) return firebaseFns.getDocs(queryRef);
+        if(typeof firebaseFns.getDocsFromServer !== 'function') throw new Error('Lecture serveur Firestore indisponible.');
+        return firebaseFns.getDocsFromServer(queryRef);
       };
       const readWhere = async (field, operator, value) => {
         const q = firebaseFns.query(firebaseFns.collection(db, 'technicalTests'), firebaseFns.where(field, operator, value));
-        return docsFromSnap(await firebaseFns.getDocs(q));
+        return docsFromSnap(await getTechnicalDocs(q));
       };
       const chunkValues = values => {
         const clean = [...new Set((values || []).map(value => String(value || '').trim()).filter(Boolean))];
@@ -5899,7 +6462,7 @@ async function technicalListData(filters={}){
         return out;
       };
       const readScopedTechnicalTests = async () => {
-        if(isAdmin() || canAccessAllPlayersForModule('tests')) return {rows:docsFromSnap(await firebaseFns.getDocs(firebaseFns.collection(db, 'technicalTests'))), complete:true, error:null};
+        if(isAdmin() || canAccessAllPlayersForModule('tests')) return {rows:docsFromSnap(await getTechnicalDocs(firebaseFns.collection(db, 'technicalTests'))), complete:true, error:null};
         const authorizedTeamIds = getAuthorizedTeamIds();
         const playerIds = players.flatMap(player => [player.playerId || player.id, player.legacyPlayerId, ...(Array.isArray(player.legacyPlayerIds) ? player.legacyPlayerIds : []), ...(Array.isArray(player.previousPlayerIds) ? player.previousPlayerIds : [])]).filter(Boolean);
         const primaryReads = [];
@@ -5924,19 +6487,27 @@ async function technicalListData(filters={}){
           fallbackReads.push(readWhere('joueuse', 'in', chunk));
         });
         const fallbackResults = fallbackReads.length ? await Promise.allSettled(fallbackReads) : [];
-        const rows = [...primaryResults, ...fallbackResults].flatMap(result => result.status === 'fulfilled' ? result.value : []);
+        const settled = technicalSettledReadSummary(primaryResults, fallbackResults);
         return {
-          rows:[...new Map(rows.map(row => [row.id || row.technicalTestId || row.testId, row])).values()],
-          complete:primaryFailures.length === 0,
-          error:primaryFailures[0]?.reason || null
+          rows:[...new Map(settled.rows.map(row => [row.id || row.technicalTestId || row.testId, row])).values()],
+          complete:settled.complete,
+          error:settled.error
         };
       };
       try{
         const scopedRead = await readScopedTechnicalTests();
         const scopedRows = scopedRead.rows;
-        scopedRows.forEach(row => {
+        const technicalCloudDeletedIds = new Set(scopedRows.filter(row => row.deleted === true).map(row => technicalRowStorageId(row)).filter(Boolean));
+        const activeScopedRows = technicalRowsWithoutTombstones(scopedRows);
+        const technicalCloudRows = normalizeTechnicalRowsForReconciliation(activeScopedRows, players);
+        technicalCloudDeletedIds.forEach(id => rawById.delete(id));
+        const localRows = localTechnicalPayload();
+        const localWithoutDeleted = technicalRowsWithoutTombstones(localRows, technicalCloudDeletedIds);
+        if(localWithoutDeleted.length !== localRows.length) saveLocalTechnicalPayload(localWithoutDeleted);
+        activeScopedRows.forEach(row => {
           const id = technicalRowStorageId(row);
-          if(id) rawById.set(id, row);
+          const localRow = id ? rawById.get(id) : null;
+          if(id && localRow?.syncPending !== true) rawById.set(id, row);
         });
         if(!scopedRead.complete){
           const partialRows = scopedRecordsForModuleAccess(normalizeTechnicalRows([...rawById.values()], players), 'tests');
@@ -5944,6 +6515,16 @@ async function technicalListData(filters={}){
           if(!partialRows.length && appDataCache.technicalRows.rows && appDataCache.technicalRows.key === cacheKey) return filterRows(appDataCache.technicalRows.rows);
           return filterRows(partialRows);
         }
+        if(reconciliationMode) filters.reconciliationProof({
+          uid:String(currentUser?.uid || ''),
+          scope:technicalAccessScopeKey(),
+          attempt:filters.reconciliationAttempt,
+          complete:true,
+          serverConfirmed:readMetadata.fromCache !== true,
+          hasPendingWrites:readMetadata.hasPendingWrites === true,
+          rows:technicalCloudRows,
+          deletedIds:[...technicalCloudDeletedIds]
+        });
       }catch(error){
         const code = String(error?.code || '').toLowerCase();
         const status = code.includes('permission') ? 'permission-denied' : 'network-error';
@@ -6034,6 +6615,7 @@ async function technicalSaveTest(test={}){
     objectifs:test.objectifs || {},
     testType:test.testType || 'jongles',
     type:'technicalTest',
+    deleted:false,
     finalized,
     status:finalized ? 'finalized' : (test.status && test.status !== 'finalized' ? test.status : ''),
     finalizedAtIso:finalized ? (test.finalizedAtIso || now) : (test.finalizedAtIso || ''),
@@ -6081,7 +6663,22 @@ async function technicalDeleteTest(testId){
     || incoming
     || {};
   if(target.teamId && !canAccessTeamId(target.teamId)) throw new Error('Accès non autorisé à cette équipe.');
-  if(db && currentUser) await firebaseFns.deleteDoc(firebaseFns.doc(db, 'technicalTests', technicalTestId)).catch(error => console.warn('CoachPulse technical test already absent or delete skipped', error));
+  if(db && currentUser){
+    const deletedAtIso = new Date().toISOString();
+    const teamIds = athleticTeamIdsFromSources(target, target.playerSnapshot);
+    const deletion = firestoreSafeData({
+      deleted:true,
+      deletedAtIso,
+      deletedBy:currentUser.uid,
+      deletedByEmail:currentUser.email || '',
+      updatedAtIso:deletedAtIso,
+      updatedBy:currentUser.uid,
+      updatedByEmail:currentUser.email || '',
+      teamId:target.teamId || target.playerSnapshot?.teamId || teamIds[0] || '',
+      teamIds
+    });
+    await firebaseFns.setDoc(firebaseFns.doc(db, 'technicalTests', technicalTestId), {...deletion, updatedAt:firebaseFns.serverTimestamp ? firebaseFns.serverTimestamp() : undefined}, {merge:true});
+  }
   saveLocalTechnicalPayload(local.filter(row => technicalRowStorageId(row) !== technicalTestId));
   invalidateAppDataCaches('technical');
   invalidateAppDataCaches('playerProfiles');
@@ -6910,7 +7507,7 @@ var adminMergeDuplicatePlan = typeof adminMergeDuplicatePlan === 'function' ? ad
 var adminAnalyzeCleanPlayersReference = typeof adminAnalyzeCleanPlayersReference === 'function' ? adminAnalyzeCleanPlayersReference : (async () => ({items:[], count:0}));
 var adminApplyCleanPlayersReference = typeof adminApplyCleanPlayersReference === 'function' ? adminApplyCleanPlayersReference : (async () => ({updated:0}));
 window.CoachPulseCentralData = {collections:FIRESTORE_COLLECTIONS, modules:getModuleCatalog, moduleRegistry:getModuleCatalog, seasonFromDate, currentSeason, normalizePlayer, matchSyncCapabilities, matchSaveToFirestore, matchSavePostMatchTransactional, matchListFromFirestore, playerForSeason, playerSeasonSnapshot, categorySnapshotForSeason, listPlayers, listTeams, getPlayer, mergeTechnicalPlayerFootHints, playerMeasurementsCapabilities, playerMeasurementsList, playerMeasurementsAdd, playerMeasurementsUpdate, playerMeasurementsDelete, medicalCapabilities, medicalListPlayers, medicalListData, medicalSaveInjury, medicalAddUpdate, medicalDeleteInjuries, medicalExport, athleticCapabilities, athleticListData, athleticSaveTest, athleticDeleteTest, athleticExport, technicalCapabilities, technicalListData, technicalSaveTest, technicalDeleteTest, presenceListEvents, presenceListEventsByMonth, presenceLoadEventAttendance, presenceSaveEvent, presenceDeleteEvent, presenceLoadSettings, presenceSaveSettings, presenceSubscribeEvents, presenceSubscribeEventsByMonth, presenceSubscribeSettings, playerProfileLoadData, teamProfileLoadData, collectCentralFirestoreDocs, migrateLocalDataToCentralFirestore, pullCentralPlayersToLocal, exportCentralFirestore, importPlayerRowsToFirestore, parseImportFile, buildImportPlan, analyzeImportAgainstFirestore, simulateDataHubSync, syncDataHubItems, readSyncLogs, adminListPlayers, adminBuildDuplicateMergePlan, adminMergeDuplicatePlan, adminRepairPlayerIdsByIdentity, adminRepairTeamIds, adminAnalyzeCleanPlayersReference, adminApplyCleanPlayersReference, adminCreatePlayer, adminUpdatePlayer, adminArchivePlayer, adminDeletePlayer, adminReadChangeLogs, adminExportPlayers, adminListTeamsAndSettings, adminSaveTeam, adminArchiveTeam, adminSaveDatabaseOptions, adminMergePlayers};
-Object.assign(window.CoachPulseCentralData, {matchPrepareHistoricalEventsRevision, technicalDataStatus, accessContext, getAuthorizedTeamIds, canViewModule, canEditModule, canDeleteData, canAccessTeam:canAccessTeamId, canAccessPlayer:canAccessPlayerRecord, canAccessAllPlayersForModule, canAccessPlayerForModule, canAccessRecord, filterAuthorizedTeams, filterAuthorizedPlayers, filterAuthorizedPlayersForModule, filterAuthorizedRecords, filterAuthorizedRecordsForModule});
+Object.assign(window.CoachPulseCentralData, {matchPrepareHistoricalEventsRevision, technicalDataStatus, accessContext, getAuthorizedTeamIds, canViewModule, canEditModule, canDeleteData, canAccessTeam:canAccessTeamId, canAccessPlayer:canAccessPlayerRecord, canAccessAllPlayersForModule, canAccessPlayerForModule, canAccessRecord, filterAuthorizedTeams, filterAuthorizedPlayers, filterAuthorizedPlayersForModule, filterAuthorizedRecords, filterAuthorizedRecordsForModule, loadLegacyArchiveForExport});
 function instrumentCentralDataBoundaries(){
   const operations = {
     listPlayers:['players:load','sync','players'], listTeams:['teams:load','sync','teams'], getPlayer:['player:load','loading','player-profile'],
@@ -6936,6 +7533,14 @@ function instrumentCentralDataBoundaries(){
   });
 }
 instrumentCentralDataBoundaries();
+function assertSyncCloudAttemptCurrent(syncAttempt, syncUid, syncScope){
+  const currentUid = currentUser?.uid || null;
+  const currentScope = technicalAccessScopeKey();
+  if(syncStateService.isCurrent(syncAttempt) && currentUid === syncUid && currentScope === syncScope) return;
+  const error = new Error('Le compte ou le périmètre utilisateur a changé pendant la synchronisation.');
+  error.name = 'SyncCloudAttemptChangedError';
+  throw error;
+}
 async function syncCloud(manual=false){
   if(applyingCloud) return;
   const syncUid = currentUser?.uid || null;
@@ -6948,6 +7553,7 @@ async function syncCloud(manual=false){
   }
   if(!db || !currentUser) return updateSyncState('Connexion staff requise');
   const syncUser = currentUser;
+  const syncScope = technicalAccessScopeKey();
   const cloudSyncDiagnostic = {function:'syncCloud', module:'cloud', scope:'user', collection:'coachpulse_common_base', operation:'write'};
   const loadingOperation = safeLoadingCall('start', ['cloud:sync', {kind:'sync', diagnostic:cloudSyncDiagnostic}]);
   let syncAttempt = null;
@@ -6956,36 +7562,65 @@ async function syncCloud(manual=false){
     updateSyncState('🔄 Synchronisation...');
     const ref = getCloudRef();
     const payload = buildPayload();
-    const existingSnap = await firebaseFns.getDoc(ref);
+    if(typeof firebaseFns.getDocFromServer !== 'function') throw new Error('Lecture serveur Firestore indisponible.');
+    const existingSnap = await firebaseFns.getDocFromServer(ref);
     if(!syncStateService.isCurrent(syncAttempt)){ try{ loadingOperation?.end?.(); }catch(_error){} return; }
     const existingItems = existingSnap.exists() ? existingSnap.data()?.items : {};
-    const mergedPayload = {...payload, items:mergedCommonBaseItems(existingItems, payload.items)};
-    const safePayload = firestorePayloadService.prepare(mergedPayload, {rootPath:'$', maxBytes:900 * 1024});
-    const itemsHash = hashItems(safePayload.items);
-    const cloudDocument = {
-      ...safePayload,
-      updatedAt:firebaseFns.serverTimestamp(),
-      updatedAtIso:new Date().toISOString(),
-      updatedBy:syncUser.uid,
-      updatedByEmail:syncUser.email,
-      updatedByClient:CLIENT_ID,
-      itemsHash
-    };
-    // Remplacer la map items retire uniquement les anciennes copies désormais normalisées,
-    // tout en conservant les autres clés legacy récupérées juste au-dessus.
-    if(existingSnap.exists()) await firebaseFns.updateDoc(ref, cloudDocument);
-    else await firebaseFns.setDoc(ref, cloudDocument);
+    const legacyReconciliation = await reconcileLegacyCommonBaseItems(existingItems, {uid:syncUser.uid, scope:syncScope, token:syncAttempt});
     if(!syncStateService.isCurrent(syncAttempt)){ try{ loadingOperation?.end?.(); }catch(_error){} return; }
+    let itemsHash = '';
+    await firebaseFns.runTransaction(db, async transaction => {
+      assertSyncCloudAttemptCurrent(syncAttempt, syncUser.uid, syncScope);
+      const latestSnap = await transaction.get(ref);
+      assertSyncCloudAttemptCurrent(syncAttempt, syncUser.uid, syncScope);
+      const latestItems = latestSnap.exists() ? latestSnap.data()?.items || {} : {};
+      const technicalReconciliation = legacyReconciliation.decisions.coachStatsV13Rows || {};
+      if(legacyReconciliation.removableLegacyKeys.has('coachStatsV13Rows') && !technicalLegacyValueUnchanged(latestItems, technicalReconciliation)){
+        const error = new Error('La base commune a changé pendant la réconciliation. Une nouvelle vérification est requise.');
+        error.name = 'TechnicalTestsReconciliationError';
+        throw error;
+      }
+      const presenceReconciliation = legacyReconciliation.decisions.presenceSeanceV3_6_Excel || {};
+      if(legacyReconciliation.removableLegacyKeys.has('presenceSeanceV3_6_Excel') && !presenceLegacyValueUnchanged(latestItems, presenceReconciliation)){
+        const error = new Error('La base commune Présences a changé pendant la réconciliation. Une nouvelle vérification est requise.');
+        error.name = 'PresenceReconciliationError';
+        throw error;
+      }
+      if(legacyReconciliation.removableLegacyKeys.has('presenceSeanceV3_6_Excel')){
+        await assertPresenceReconciliationCurrent(transaction, presenceReconciliation);
+        assertSyncCloudAttemptCurrent(syncAttempt, syncUser.uid, syncScope);
+        await assertPresenceLocalReconciliationCurrent(presenceReconciliation.localProof);
+        assertSyncCloudAttemptCurrent(syncAttempt, syncUser.uid, syncScope);
+      }
+      const mergedPayload = {...payload, items:mergedCommonBaseItems(latestItems, payload.items, {removableLegacyKeys:legacyReconciliation.removableLegacyKeys})};
+      const archiveResult = await archiveLegacyItemsForBudget(transaction, latestSnap, mergedPayload, syncUser, legacyReconciliation.removableLegacyKeys);
+      assertSyncCloudAttemptCurrent(syncAttempt, syncUser.uid, syncScope);
+      const safePayload = firestorePayloadService.prepare(archiveResult.payload, {rootPath:'$', maxBytes:COMMON_BASE_MAX_BYTES});
+      itemsHash = hashItems(safePayload.items);
+      const cloudDocument = {
+        ...safePayload,
+        updatedAt:firebaseFns.serverTimestamp(),
+        updatedAtIso:new Date().toISOString(),
+        updatedBy:syncUser.uid,
+        updatedByEmail:syncUser.email,
+        updatedByClient:CLIENT_ID,
+        itemsHash,
+        legacyArchives:archiveResult.archiveRefs
+      };
+      assertSyncCloudAttemptCurrent(syncAttempt, syncUser.uid, syncScope);
+      if(latestSnap.exists()) transaction.update(ref, cloudDocument);
+      else transaction.set(ref, cloudDocument);
+    });
+    if(!syncStateService.isCurrent(syncAttempt)){ try{ loadingOperation?.end?.(); }catch(_error){} return; }
+    await firebaseFns.waitForPendingWrites(db);
+    assertSyncCloudAttemptCurrent(syncAttempt, syncUser.uid, syncScope);
     legacyManagedCloudItemsCleaned = true;
     lastCloudItemsHash = itemsHash;
     storage.set('coachpulse:lastCloudSync', new Date().toISOString(), {recover:true});
     storage.clearPendingSync();
     updateCloudKpis();
     updateSyncState('Cloud synchronisé');
-    Promise.resolve(firebaseFns.waitForPendingWrites(db)).then(
-      () => syncStateService.confirm(syncOperationId, {module:'legacy-cloud-sync', token:syncAttempt}),
-      error => syncStateService.fail(syncOperationId, error, {module:'legacy-cloud-sync', token:syncAttempt})
-    );
+    syncStateService.confirm(syncOperationId, {module:'legacy-cloud-sync', token:syncAttempt});
     try{ loadingOperation?.end?.(); }catch(_error){}
     if(manual) notifySuccess('Synchronisation cloud OK.');
   }catch(e){
