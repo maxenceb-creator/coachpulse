@@ -164,6 +164,31 @@ async function test(name, callback) {
 }
 
 async function main() {
+  await test('five-a-side formations, bench and local reload', () => {
+    const h = matchHarness();
+    const {SYSTEMS, POSITIONS} = h.sandbox.CoachPulseCoachStatsConfig;
+    assert.deepEqual(Array.from(SYSTEMS[5]), ['1-2-1', '2-1-1', '2-2']);
+    for (const format of [5, 8, 11]) {
+      for (const system of SYSTEMS[format]) {
+        assert.equal(POSITIONS[system].length, format);
+        assert.equal(new Set(POSITIONS[system].map(slot => slot[0])).size, format);
+      }
+    }
+    h.run("state.format='5';state.system='4-3-3';state.matchType='friendly';state.called=Array.from({length:7},(_,i)=>'Test '+i);ensure()");
+    assert.equal(h.state().system, '1-2-1');
+    assert.equal(h.state().format, '5');
+    h.getNode('format').value = '5';
+    h.run("updateFormat();quickSystemChange('2-2')");
+    assert.equal(h.state().system, '2-2');
+    assert.equal(Object.values(h.state().lineup).filter(Boolean).length, 5);
+    assert.equal(h.state().bench.length, 2);
+    assert.equal(h.run('snapshotCurrentMatch().format'), '5');
+    h.run('state.savedMatches.push(snapshotCurrentMatch());save();state.format="8";load()');
+    assert.equal(h.state().format, '5');
+    assert.equal(h.state().savedMatches[0].format, '5');
+    assert.equal(h.state().matchType, 'friendly');
+  });
+
   await test('active lineup drag coalesces pitch refreshes until the exact session finishes', () => {
     const h = matchHarness();
     h.run(`
