@@ -216,6 +216,7 @@
       players:(base.players || []).filter(row => Data.rowMatchesPlayer(row, aliases) || aliases.includes(row.playerId || row.id)),
       attendance:(base.attendance || []).filter(row => Data.rowMatchesPlayer(row, aliases)),
       matchEvents:(base.matchEvents || []).filter(row => Data.rowMatchesPlayer(row, aliases)),
+      matchCompletionEvents:base.matchEvents || [],
       technicalTests:(base.technicalTests || []).filter(row => Data.rowMatchesPlayer(row, aliases)),
       physicalTests:(base.physicalTests || []).filter(row => Data.rowMatchesPlayer(row, aliases)),
       playerMeasurements:(base.playerMeasurements || []).filter(row => row.playerId === playerId),

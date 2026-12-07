@@ -15,8 +15,8 @@ const match = (overrides={}) => ({
   players:{A:{playerId:'a', seconds:600, positionSeconds:{GB:600}, but:3}},
   opp:{tirCadreAdv:8, tirNonCadreAdv:5, butAdv:2}, ...overrides
 });
-const summarize = (matches, filters={}, playerId='a') => window.PlayerProfileStats.summarize(
-  {playerId}, new Proxy({matches}, {get:(target,key) => target[key] || []}), {filters}
+const summarize = (matches, filters={}, playerId='a', matchCompletionEvents=[]) => window.PlayerProfileStats.summarize(
+  {playerId}, new Proxy({matches, matchCompletionEvents}, {get:(target,key) => target[key] || []}), {filters}
 );
 const cells = (summary, mode='goalkeeper') => window.PlayerProfileRender.matchActionCells(summary, mode);
 const full = summarize([match()]);
@@ -28,7 +28,24 @@ assert.equal((cells(full).match(/<span>/g) || []).length, 10);
 assert.equal((cells(full, 'field').match(/<span>/g) || []).length, 10);
 assert.match(cells(full, 'field'), /<b>3<\/b>Buts/);
 const zero = match({scoreThem:0, opp:{tirCadreAdv:0, tirNonCadreAdv:0, butAdv:0}});
-assert.equal(summarize([zero]).goalkeeper.cleanSheets, 1);
+const finished = {...zero, matchId:'finished'};
+const end = {matchId:'finished', system:true, player:'Match', action:'Fin du match', ts:1000, t:'10:00'};
+const withEnd = (match, events=[end]) => summarize([match], {}, 'a', events);
+assert.equal(withEnd(finished).goalkeeper.cleanSheets, 1);
+assert.equal(withEnd({...match(), matchId:'finished'}).goalkeeper.cleanSheetEligible, 1);
+assert.equal(withEnd({...match(), matchId:'finished'}).goalkeeper.cleanSheets, 0);
+assert.equal(withEnd({...finished, matchEnded:true}, []).goalkeeper.cleanSheets, 1);
+for(const events of [[], [{...end, matchId:'other'}], [{...end, deleted:true}],
+  [{...end, obsolete:true}], [{...end, t:'09:59'}], [end, {...end, action:'Reprise', ts:1001}]]){
+  const result = withEnd(finished, events);
+  assert.equal(result.goalkeeper.cleanSheetEligible, 0);
+  assert.match(cells(result), /<b>N\/D<\/b>Clean sheets/);
+}
+assert.equal(withEnd({...finished, matchEnded:false}).goalkeeper.cleanSheetEligible, 0);
+const partial = summarize([finished, {...zero, matchId:'unknown'}], {}, 'a', [end]);
+assert.equal(partial.goalkeeper.cleanSheets, 1);
+assert.equal(partial.goalkeeper.cleanSheetEligible, 1);
+assert.equal(partial.goalkeeper.usable, 2);
 assert.match(cells(summarize([zero])), /<b>N\/D<\/b>Taux/);
 for(const overrides of [{status:'LIVE'}, {matchEnded:false}, {scoreThem:1}, {scoreThem:null}]){
   assert.equal(summarize([{...zero, ...overrides}]).goalkeeper.cleanSheetEligible, 0);

@@ -112,8 +112,29 @@
     totals.history.sort((a,b) => String(b.date).localeCompare(String(a.date)));
     return totals;
   }
-  function goalkeeperPerformance(player, matches){
+  function matchCompletionConfirmed(match, events){
+    if(match.matchEnded === false) return false;
+    if(match.matchEnded === true) return true;
+    const active = event => event && !event.deleted && !event.deletedAt && !event.obsolete && !event.supersededBy;
+    const clock = event => {
+      const parts = text(event.t).match(/^(\d+):([0-5]\d)$/);
+      return parts ? Number(parts[1]) * 60 + Number(parts[2]) : null;
+    };
+    const latest = events.filter(active).reduce((time, event) => Math.max(time, n(event.ts)), 0);
+    const last = events.filter(event => active(event) && n(event.ts) === latest);
+    return latest > 0 && last.length === 1 && last.some(event => event.system === true
+      && event.player === 'Match' && event.action === 'Fin du match'
+      && clock(event) === Math.round(n(match.elapsed)));
+  }
+  function goalkeeperPerformance(player, matches, events){
     const total = {matches:0, seconds:0, usable:0, saves:0, goals:0, wide:0, cleanSheets:0, cleanSheetEligible:0};
+    const eventsByMatch = new Map();
+    for(const event of events){
+      const id = text(event?.matchId);
+      if(!id) continue;
+      if(!eventsByMatch.has(id)) eventsByMatch.set(id, []);
+      eventsByMatch.get(id).push(event);
+    }
     const count = value => (typeof value === 'number' || (typeof value === 'string' && value.trim()))
       && Number.isSafeInteger(Number(value)) && Number(value) >= 0 ? Number(value) : null;
     for(const match of matches){
@@ -141,7 +162,8 @@
       total.goals += goals;
       total.wide += wide;
       const score = count(match.scoreThem ?? match.goalsAgainst);
-      if(text(match.status).toUpperCase() === 'COMPLETED' && match.matchEnded !== false && score === goals){
+      const linked = eventsByMatch.get(text(match.matchId || match.id)) || [];
+      if(score === goals && matchCompletionConfirmed(match, linked)){
         total.cleanSheetEligible++;
         if(goals === 0) total.cleanSheets++;
       }
@@ -267,7 +289,7 @@
     const keeperMatches = team ? matches.filter(match =>
       [match.team, match.teamSnapshot?.name, Data?.teamLabel?.(match), match.teamId,
         ...(Array.isArray(match.teamIds) ? match.teamIds : [])].includes(team)) : matches;
-    const goalkeeper = goalkeeperPerformance(player, keeperMatches);
+    const goalkeeper = goalkeeperPerformance(player, keeperMatches, collections.matchCompletionEvents || collections.matchEvents || []);
     goalkeeper.mainPosition = keeperMatches === matches ? matchSummary.mainPosition : matchPerformance(player, keeperMatches).mainPosition;
     const attendanceSummary = attendanceBreakdown(allAttendance, sessions);
     const linkedCounts = {
