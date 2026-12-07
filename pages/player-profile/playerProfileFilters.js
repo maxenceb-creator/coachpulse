@@ -38,8 +38,8 @@
   }
   function filterMatches(matches=[], state){
     const period = periodFromState(state);
-    const matchType = state.filters.matchType || '';
-    return matches.filter(match => rowInPeriod(match, period) && (!matchType || matchTypeOf(match) === matchType));
+    const types = state.filters.matchTypes;
+    return matches.filter(match => rowInPeriod(match, period) && (!types || types.includes(matchTypeOf(match))));
   }
   function seasonsFromCollections(collections){
     const set = new Set([Data.currentSeason()]);

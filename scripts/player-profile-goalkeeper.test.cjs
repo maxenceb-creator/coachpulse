@@ -70,3 +70,18 @@ assert.equal(summarize([field, match()]).goalkeeper.mainPosition, 'DC');
 assert.equal(summarize([match(), match({team:'U13 A'}), match({season:'2025-2026'})],
   {team:'U11 A', season:'2026-2027'}).goalkeeper.matches, 1);
 console.log('Goalkeeper calculations and indicator cells passed.');
+
+window.PlayerProfileData.text = value => String(value || '');
+window.PlayerProfileData.currentSeason = () => '2026-2027';
+vm.runInNewContext(fs.readFileSync('pages/player-profile/playerProfileFilters.js', 'utf8'), {window});
+const types = ['championship','tournament','futsal','friendly',''];
+const fixtures = types.map(matchType => match({matchType}));
+for(const [selection, expected] of [[null,types],[types,types],[['championship'],['championship']],
+  [['tournament'],['tournament']],[['championship','tournament'],['championship','tournament']],
+  [['championship','futsal'],['championship','futsal']],[[''],['']], [[],[]]]){
+  const rows = window.PlayerProfileFilters.filterMatches(fixtures, {filters:{periodMode:'season', matchTypes:selection}});
+  assert.deepEqual(rows.map(row => row.matchType), expected);
+}
+assert.equal((window.PlayerProfileRender.renderMatchSummary(full, 'goalkeeper').match(/aria-pressed=/g) || []).length, 2);
+assert.match(window.PlayerProfileRender.renderMatchSummary(full, 'goalkeeper'), /data-match-indicator-mode="goalkeeper" aria-pressed="true"/);
+assert.doesNotMatch(window.PlayerProfileRender.renderMatchSummary(summarize([field])), /data-match-indicator-mode/);

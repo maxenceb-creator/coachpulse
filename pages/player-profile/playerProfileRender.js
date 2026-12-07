@@ -96,7 +96,6 @@
           <div class="field"><label>Saison</label><select id="seasonSelect">${seasons.map(s => option(s,s,state.filters.season)).join('')}</select></div>
           <div class="field"><label>Début</label><input id="startDate" type="date" value="${esc(state.filters.startDate || '')}"></div>
           <div class="field"><label>Fin</label><input id="endDate" type="date" value="${esc(state.filters.endDate || '')}"></div>
-          <div class="field"><label>Type de match</label><select id="matchTypeFilter">${option('','Tous les types',state.filters.matchType || '')}${option('championship','Championnat',state.filters.matchType)}${option('tournament','Tournoi',state.filters.matchType)}${option('futsal','Futsal',state.filters.matchType)}${option('friendly','Match amical',state.filters.matchType)}</select></div>
         </div>
         <div class="tabs">
           <button class="tab active" data-view="overview">Synthèse</button>
@@ -170,7 +169,7 @@
     <form id="measurementForm" class="measurement-form" hidden novalidate><input type="hidden" id="measurementId"><div class="field"><label for="measurementHeight">Taille (cm)</label><input id="measurementHeight" type="number" inputmode="decimal" min="80" max="230" step="0.1" required></div><div class="field"><label for="measurementWeight">Poids (kg)</label><input id="measurementWeight" type="number" inputmode="decimal" min="15" max="200" step="0.1" required></div><div class="field"><label for="measurementDate">Date de la mesure</label><input id="measurementDate" type="date" required></div><div class="measurement-form-actions"><button type="submit" class="primary">Enregistrer</button><button type="button" id="cancelMeasurementBtn">Annuler</button></div><p id="measurementMessage" class="form-message" role="status"></p></form>
     ${table(['Date','Taille','Poids','Actions'],rows,'Aucune mesure physique enregistrée.')}`;
   }
-  function renderOverview(summary, matchMode){
+  function renderOverview(summary, matchMode, matchInput=summary, matchTypes=null){
     const actionMax = Math.max(1, ...Object.values(summary.actions));
     return `<section class="player-sheet">
       <nav class="sheet-tabs" aria-label="Sections fiche">
@@ -208,7 +207,7 @@
       </section>
       <section class="sheet-grid">
         <article id="presences" class="panel stat-section wide sheet-section" data-sheet-section="presences" hidden><h2>Présences</h2>${renderAttendanceSummary(summary)}${renderAttendanceTable(summary.attendance)}</article>
-        <article id="matchs" class="panel stat-section wide sheet-section" data-sheet-section="matchs" hidden><h2>Matchs</h2>${renderMatchSummary(summary, matchMode)}</article>
+        <article id="matchs" class="panel stat-section wide sheet-section" data-sheet-section="matchs" hidden><h2>Matchs</h2>${renderMatchTypeFilter(summary.matches, matchTypes)}<div data-match-summary>${renderMatchSummary(matchInput, matchMode)}</div></article>
         <article id="technique" class="panel stat-section wide sheet-section" data-sheet-section="technique" hidden><h2>Tests techniques</h2>${summary.technicalTests.length ? renderTechnicalTests(summary.technicalTests) : '<div class="empty-state">Aucun test technique sur cette période.</div>'}</article>
         <article id="athletique" class="panel stat-section wide sheet-section" data-sheet-section="athletique" hidden><h2>Tests athlétiques</h2>${summary.physicalTests.length ? renderPhysicalTests(summary.physicalTests) : '<div class="empty-state">Aucun test athlétique sur cette période.</div>'}</article>
         <article id="donnees-physiques" class="panel stat-section wide sheet-section" data-sheet-section="donnees-physiques" hidden><h2>Données physiques</h2>${renderMeasurements(summary)}</article>
@@ -310,11 +309,18 @@
     ];
     return actions.map(([label,value]) => `<span><b>${esc(value)}</b>${esc(label)}</span>`).join('');
   }
+  function renderMatchTypeFilter(matches=[], types=null){
+    const keys = ['championship','tournament','futsal','friendly'];
+    if(matches.some(match => !Filters.matchTypeOf(match))) keys.push('');
+    return `<details data-match-types><summary>Types de match</summary><label><input type="checkbox" data-match-all ${!types || keys.every(key => types.includes(key)) ? 'checked' : ''}> Tous les types</label><div>${keys.map(key =>
+      `<label><input type="checkbox" data-match-type value="${key}" ${!types || types.includes(key) ? 'checked' : ''}> ${esc(Filters.matchTypeLabel({matchType:key}))}</label>`).join(' ')}</div></details>`;
+  }
   function renderMatchSummary(summary={}, mode='field'){
     const stats = summary.matchSummary || {};
     if(!stats.matches) return '<div class="empty-state">Aucune donnée individuelle de match sur cette période.</div>';
     const gb = summary.goalkeeper;
-    const selector = gb?.matches ? `<select data-match-indicator-mode aria-label="Mode des indicateurs cumulés">${option('field','Joueuse de champ',mode)}${option('goalkeeper','Gardienne',mode)}</select>` : '';
+    const selector = gb?.matches ? `<div class="match-indicator-modes" role="group" aria-label="Mode des indicateurs cumulés">${[['field','Joueuse de champ'],['goalkeeper','Gardienne']].map(([value,label]) =>
+      `<button type="button" data-match-indicator-mode="${value}" aria-pressed="${mode === value}">${label}</button>`).join('')}</div>` : '';
     const coverage = gb?.matches && (gb.usable < gb.matches || gb.cleanSheetEligible < gb.usable)
       ? `<small data-match-indicator-coverage ${mode === 'goalkeeper' ? '' : 'hidden'}>${gb.usable}/${gb.matches} matchs exploitables${gb.cleanSheetEligible < gb.usable ? ` · ${gb.cleanSheetEligible} pour les clean sheets` : ''}</small>` : '';
     const positions = Object.entries(stats.positionSeconds || {}).sort((a,b) => b[1] - a[1]);
@@ -466,5 +472,5 @@
     const candidates = filteredPlayers(state);
     return `<section class="panel"><h2>Comparaison entre joueuses</h2><div class="notice">Période utilisée : ${esc(Filters.periodFromState(state).label)}</div><div class="compare-picker">${candidates.map(p => `<label class="compare-choice"><input type="checkbox" data-compare-player value="${esc(p.playerId)}" ${selected.has(p.playerId) ? 'checked' : ''}> <span>${esc(Data.displayName(p))}</span></label>`).join('')}</div><table class="compare-table"><thead><tr><th>Joueuse</th><th>Présence</th><th>Charge</th><th>Matchs</th><th>Tests athlétiques</th><th>Blessures</th></tr></thead><tbody>${rows.length ? rows.map(row => `<tr><td>${esc(Data.displayName(row.player))}</td><td>${row.summary.kpis.presenceRate}%</td><td>${row.summary.kpis.minutes} min</td><td>${row.summary.kpis.matches}</td><td>${row.summary.physicalTests.length}</td><td>${row.summary.kpis.injuries}</td></tr>`).join('') : '<tr><td colspan="6">Sélectionne une ou plusieurs joueuses.</td></tr>'}</tbody></table></section>`;
   }
-  global.PlayerProfileRender = {esc, renderControls, renderIdentity, renderKpis, renderOverview, matchActionCells, renderEvents, renderTechnicalTests, renderPhysicalTests, renderSeasonCompare, renderPlayerCompare};
+  global.PlayerProfileRender = {esc, renderControls, renderIdentity, renderKpis, renderOverview, renderMatchSummary, matchActionCells, renderEvents, renderTechnicalTests, renderPhysicalTests, renderSeasonCompare, renderPlayerCompare};
 })(window);

@@ -123,6 +123,9 @@ button.danger{color:var(--red);border-color:#fecaca;background:#fff5f5}
 .match-action-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
 .match-action-grid span{display:flex;align-items:center;justify-content:space-between;gap:8px;border:1px solid rgba(29,153,91,.16);border-radius:8px;background:var(--mint);padding:8px;color:var(--muted);font-size:11px;font-weight:900}
 .match-action-grid b{color:var(--deep);font-size:16px}
+.match-indicator-modes{display:flex;gap:7px;margin-bottom:7px}
+.match-indicator-modes button{font:inherit;color:var(--deep);background:var(--mint);border:1px solid rgba(29,153,91,.25);border-radius:8px;padding:6px 9px}
+.match-indicator-modes button[aria-pressed="true"]{background:var(--deep);color:#fff}
 .match-position-list{display:grid;gap:8px}
 .match-position-list>div{display:grid;grid-template-columns:48px 1fr 72px;gap:8px;align-items:center}
 .match-position-list b{color:var(--green)}

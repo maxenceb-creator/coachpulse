@@ -15,7 +15,8 @@
     filteredCollectionCache:{},
     seasons:[Data.currentSeason()],
     view:'overview',
-    filters:{team:'', matchType:'', periodMode:'season', season:Data.currentSeason(), startDate:'', endDate:'', compareSeasonA:'', compareSeasonB:Data.currentSeason(), comparePlayerIds:[]},
+    matchTypes:null,
+    filters:{team:'', periodMode:'season', season:Data.currentSeason(), startDate:'', endDate:'', compareSeasonA:'', compareSeasonB:Data.currentSeason(), comparePlayerIds:[]},
     renderToken:0,
     loadingPlayerId:'',
     criticalError:null
@@ -181,7 +182,6 @@
     document.getElementById('seasonSelect')?.addEventListener('change', async event => { state.filters.season = event.target.value; await render(); });
     document.getElementById('startDate')?.addEventListener('change', async event => { state.filters.startDate = event.target.value; await render(); });
     document.getElementById('endDate')?.addEventListener('change', async event => { state.filters.endDate = event.target.value; await render(); });
-    document.getElementById('matchTypeFilter')?.addEventListener('change', async event => { state.filters.matchType = event.target.value; await render(); });
     document.querySelectorAll('[data-view]').forEach(btn => btn.addEventListener('click', async () => { state.view = btn.dataset.view; await render(); }));
     document.querySelectorAll('[data-sheet-target]').forEach(tab => tab.addEventListener('click', event => {
       event.preventDefault();
@@ -249,16 +249,22 @@
     const period = Filters.periodFromState(state);
     const selectedCollections = collectionsForPlayer(state.selectedPlayerId);
     const summary = Stats.summarize(selectedPlayer, selectedCollections, state);
-    if(state.matchIndicatorChoice?.playerId !== state.selectedPlayerId || !summary.goalkeeper.matches){
-      state.matchIndicatorChoice = null;
-    }
-    const matchMode = state.matchIndicatorChoice?.mode ||
-      (summary.goalkeeper.matches && summary.goalkeeper.mainPosition === 'GB' ? 'goalkeeper' : 'field');
+    const matchInput = () => {
+      const input = state.matchTypes === null ? summary : Stats.summarize(selectedPlayer, selectedCollections,
+        {...state, filters:{...state.filters, matchTypes:state.matchTypes}});
+      if(state.matchIndicatorChoice?.playerId !== state.selectedPlayerId || !input.goalkeeper.matches){
+        state.matchIndicatorChoice = null;
+      }
+      const mode = state.matchIndicatorChoice?.mode ||
+        (input.goalkeeper.matches && input.goalkeeper.mainPosition === 'GB' ? 'goalkeeper' : 'field');
+      return {input, mode};
+    };
+    let {input, mode} = matchInput();
     const hasSelectedPlayer = !!state.selectedPlayerId;
     const hasSelectedData = hasSelectedPlayer && !!state.collectionCache[state.selectedPlayerId];
     const isLoadingSelected = state.loadingPlayerId === state.selectedPlayerId;
     let body = hasSelectedData
-      ? Render.renderOverview(summary, matchMode)
+      ? Render.renderOverview(summary, mode, input, state.matchTypes)
       : `<section class="panel"><div class="empty-state">${isLoadingSelected ? 'Chargement complet de la fiche joueuse...' : 'Sélectionne une joueuse pour charger sa fiche complète.'}</div></section>`;
     if(hasSelectedData && state.view === 'timeline') body = `<section class="grid"><article class="panel"><h2>Présences et charge</h2>${summary.attendance.length ? Render.renderEvents(summary.attendance,'status','minutes') : '<div class="empty-state">Aucune présence sur cette période.</div>'}</article><article class="panel"><h2>Evolution saison</h2>${Render.renderEvents([...summary.physicalTests,...summary.technicalTests,...summary.matchEvents,...summary.injuries],'source','value')}</article></section>`;
     if(hasSelectedData && state.view === 'seasonCompare') body = Render.renderSeasonCompare(Compare.compareSeasons(selectedPlayer, selectedCollections, state), state);
@@ -277,13 +283,27 @@
       ? `<div class="notice">Certaines sections secondaires sont temporairement indisponibles (${state.payload.readErrors.length}).</div>`
       : '';
     root.innerHTML = Render.renderControls(state) + optionalNotice + Render.renderKpis(summary) + body;
-    const indicatorMode = root.querySelector('[data-match-indicator-mode]');
-    indicatorMode?.addEventListener('change', () => {
-      state.matchIndicatorChoice = {playerId:state.selectedPlayerId, mode:indicatorMode.value};
-      const block = indicatorMode.closest('.match-summary-block');
-      block.querySelector('.match-action-grid').innerHTML = Render.matchActionCells(summary, indicatorMode.value);
+    const matchBlock = root.querySelector('#matchs');
+    matchBlock?.addEventListener('click', event => {
+      const button = event.target.closest('[data-match-indicator-mode]');
+      if(!button) return;
+      mode = button.dataset.matchIndicatorMode;
+      state.matchIndicatorChoice = {playerId:state.selectedPlayerId, mode};
+      const block = button.closest('.match-summary-block');
+      block.querySelectorAll('[data-match-indicator-mode]').forEach(item => item.setAttribute('aria-pressed', String(item === button)));
+      block.querySelector('.match-action-grid').innerHTML = Render.matchActionCells(input, mode);
       const coverage = block.querySelector('[data-match-indicator-coverage]');
-      if(coverage) coverage.hidden = indicatorMode.value !== 'goalkeeper';
+      if(coverage) coverage.hidden = mode !== 'goalkeeper';
+    });
+    matchBlock?.querySelector('[data-match-types]').addEventListener('change', event => {
+      const all = matchBlock.querySelector('[data-match-all]');
+      const options = [...matchBlock.querySelectorAll('[data-match-type]')];
+      if(event.target === all) options.forEach(item => { item.checked = all.checked; });
+      all.checked = options.every(item => item.checked);
+      all.indeterminate = !all.checked && options.some(item => item.checked);
+      state.matchTypes = all.checked ? null : options.filter(item => item.checked).map(item => item.value);
+      ({input, mode} = matchInput());
+      matchBlock.querySelector('[data-match-summary]').innerHTML = Render.renderMatchSummary(input, mode);
     });
     document.getElementById('identityCard').innerHTML = Render.renderIdentity(selectedPlayer, period, summary);
     document.querySelectorAll('[data-view]').forEach(btn => btn.classList.toggle('active', btn.dataset.view === state.view));
