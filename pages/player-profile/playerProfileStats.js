@@ -143,11 +143,28 @@
       autresAbsences:0
     };
     const sessionIds = new Set(sessions.map(row => String(row.sessionId || row.id || '')).filter(Boolean));
+    const sessionsById = new Map(sessions.map(row => [String(row.sessionId || row.id || ''), row]));
+    const teamIds = row => [row.teamId, ...(Array.isArray(row.teamIds) ? row.teamIds : [])].filter(Boolean);
     const attendanceBySession = new Map();
+    const legacyMatches = new Map();
     attendance.forEach(row => {
       const sessionId = String(row.sessionId || row.sessionSnapshot?.sessionId || '').trim();
-      if(sessionIds.size && (!sessionId || !sessionIds.has(sessionId))) return;
+      if(sessionIds.size && !sessionIds.has(sessionId)){
+        const legacy = /^presence-event-(.+)$/.exec(sessionId);
+        if(!legacy) return;
+        const canonicalId = `presence-session-${legacy[1]}`;
+        const session = sessionsById.get(canonicalId);
+        if(!session) return;
+        const attendanceTeams = teamIds(row);
+        const sessionTeams = teamIds(session);
+        if(attendanceTeams.length && sessionTeams.length && !attendanceTeams.some(id => sessionTeams.includes(id))) return;
+        legacyMatches.set(canonicalId, row);
+        return;
+      }
       if(sessionId) attendanceBySession.set(sessionId, row);
+    });
+    legacyMatches.forEach((row, id) => {
+      if(!attendanceBySession.has(id)) attendanceBySession.set(id, row);
     });
     attendanceBySession.forEach(row => {
       const status = attendanceStatus(row);
