@@ -8,6 +8,7 @@
   const state = {
     players:[],
     selectedPlayerId:'',
+    matchIndicatorChoice:null,
     payload:null,
     collections:null,
     collectionCache:{},
@@ -126,6 +127,7 @@
     delete state.filteredCollectionCache[state.selectedPlayerId];
   }
   async function selectPlayer(playerId, options={}){
+    if(playerId !== state.selectedPlayerId) state.matchIndicatorChoice = null;
     if(!playerId){
       state.selectedPlayerId = '';
       state.payload = null;
@@ -246,11 +248,16 @@
     const period = Filters.periodFromState(state);
     const selectedCollections = collectionsForPlayer(state.selectedPlayerId);
     const summary = Stats.summarize(selectedPlayer, selectedCollections, state);
+    if(state.matchIndicatorChoice?.playerId !== state.selectedPlayerId || !summary.goalkeeper.matches){
+      state.matchIndicatorChoice = null;
+    }
+    const matchMode = state.matchIndicatorChoice?.mode ||
+      (summary.goalkeeper.matches && summary.goalkeeper.mainPosition === 'GB' ? 'goalkeeper' : 'field');
     const hasSelectedPlayer = !!state.selectedPlayerId;
     const hasSelectedData = hasSelectedPlayer && !!state.collectionCache[state.selectedPlayerId];
     const isLoadingSelected = state.loadingPlayerId === state.selectedPlayerId;
     let body = hasSelectedData
-      ? Render.renderOverview(summary)
+      ? Render.renderOverview(summary, matchMode)
       : `<section class="panel"><div class="empty-state">${isLoadingSelected ? 'Chargement complet de la fiche joueuse...' : 'Sélectionne une joueuse pour charger sa fiche complète.'}</div></section>`;
     if(hasSelectedData && state.view === 'timeline') body = `<section class="grid"><article class="panel"><h2>Présences et charge</h2>${summary.attendance.length ? Render.renderEvents(summary.attendance,'status','minutes') : '<div class="empty-state">Aucune présence sur cette période.</div>'}</article><article class="panel"><h2>Evolution saison</h2>${Render.renderEvents([...summary.physicalTests,...summary.technicalTests,...summary.matchEvents,...summary.injuries],'source','value')}</article></section>`;
     if(hasSelectedData && state.view === 'seasonCompare') body = Render.renderSeasonCompare(Compare.compareSeasons(selectedPlayer, selectedCollections, state), state);
@@ -269,6 +276,14 @@
       ? `<div class="notice">Certaines sections secondaires sont temporairement indisponibles (${state.payload.readErrors.length}).</div>`
       : '';
     root.innerHTML = Render.renderControls(state) + optionalNotice + Render.renderKpis(summary) + body;
+    const indicatorMode = root.querySelector('[data-match-indicator-mode]');
+    indicatorMode?.addEventListener('change', () => {
+      state.matchIndicatorChoice = {playerId:state.selectedPlayerId, mode:indicatorMode.value};
+      const block = indicatorMode.closest('.match-summary-block');
+      block.querySelector('.match-action-grid').innerHTML = Render.matchActionCells(summary, indicatorMode.value);
+      const coverage = block.querySelector('[data-match-indicator-coverage]');
+      if(coverage) coverage.hidden = indicatorMode.value !== 'goalkeeper';
+    });
     document.getElementById('identityCard').innerHTML = Render.renderIdentity(selectedPlayer, period, summary);
     document.querySelectorAll('[data-view]').forEach(btn => btn.classList.toggle('active', btn.dataset.view === state.view));
     bind();

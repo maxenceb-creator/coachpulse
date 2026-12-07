@@ -112,6 +112,42 @@
     totals.history.sort((a,b) => String(b.date).localeCompare(String(a.date)));
     return totals;
   }
+  function goalkeeperPerformance(player, matches){
+    const total = {matches:0, seconds:0, usable:0, saves:0, goals:0, wide:0, cleanSheets:0, cleanSheetEligible:0};
+    const count = value => (typeof value === 'number' || (typeof value === 'string' && value.trim()))
+      && Number.isSafeInteger(Number(value)) && Number(value) >= 0 ? Number(value) : null;
+    for(const match of matches){
+      const keeper = matchPlayer(match, player);
+      if(!keeper) continue;
+      const positions = keeper.positionSeconds || keeper.positions || {};
+      const played = n(keeper.seconds ?? keeper.playingSeconds ?? keeper.tempsSecondes);
+      const gb = normalizedPositionSeconds(positions, played).GB || 0;
+      if(!gb) continue;
+      total.matches++;
+      total.seconds += gb;
+      const elapsed = n(match.elapsed);
+      const otherPosition = Object.entries(positions).some(([position, seconds]) => position !== 'GB' && n(seconds) > 0);
+      const otherKeeper = Object.entries(match.players || {}).some(([name, row]) =>
+        name !== keeper.playerName && n((row?.positionSeconds || row?.positions)?.GB) > 0);
+      if(elapsed <= 0 || played <= 0 || Math.abs(played - elapsed) > 1 ||
+        Math.abs(n(positions.GB) - elapsed) > 1 || otherPosition || otherKeeper) continue;
+      const opponent = match.opp || match.opponent;
+      const saves = count(opponent?.tirCadreAdv);
+      const goals = count(opponent?.butAdv);
+      const wide = count(opponent?.tirNonCadreAdv);
+      if(saves === null || goals === null || wide === null) continue;
+      total.usable++;
+      total.saves += saves;
+      total.goals += goals;
+      total.wide += wide;
+      const score = count(match.scoreThem ?? match.goalsAgainst);
+      if(text(match.status).toUpperCase() === 'COMPLETED' && match.matchEnded !== false && score === goals){
+        total.cleanSheetEligible++;
+        if(goals === 0) total.cleanSheets++;
+      }
+    }
+    return total;
+  }
   function testValue(row={}, keys=[]){
     for(const key of keys){
       if(row.tests && row.tests[key] != null) return n(row.tests[key]);
@@ -227,6 +263,12 @@
     const latestTechnical = latest(technicalTests);
     const actions = countActions(matchEvents);
     const matchSummary = matchPerformance(player, matches);
+    const team = state.filters?.team;
+    const keeperMatches = team ? matches.filter(match =>
+      [match.team, match.teamSnapshot?.name, Data?.teamLabel?.(match), match.teamId,
+        ...(Array.isArray(match.teamIds) ? match.teamIds : [])].includes(team)) : matches;
+    const goalkeeper = goalkeeperPerformance(player, keeperMatches);
+    goalkeeper.mainPosition = keeperMatches === matches ? matchSummary.mainPosition : matchPerformance(player, keeperMatches).mainPosition;
     const attendanceSummary = attendanceBreakdown(allAttendance, sessions);
     const linkedCounts = {
       presences:attendance.length,
@@ -241,7 +283,7 @@
     };
     return {
       player,
-      attendance, sessions, matches, matchEvents, matchSummary, technicalTests, physicalTests, playerMeasurements, injuries, medical, convocations, individualReports,
+      attendance, sessions, matches, matchEvents, matchSummary, goalkeeper, technicalTests, physicalTests, playerMeasurements, injuries, medical, convocations, individualReports,
       linkedCounts,
       kpis:{
         presenceRate:attendanceSummary.presenceRate,

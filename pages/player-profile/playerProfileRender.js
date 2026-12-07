@@ -170,7 +170,7 @@
     <form id="measurementForm" class="measurement-form" hidden novalidate><input type="hidden" id="measurementId"><div class="field"><label for="measurementHeight">Taille (cm)</label><input id="measurementHeight" type="number" inputmode="decimal" min="80" max="230" step="0.1" required></div><div class="field"><label for="measurementWeight">Poids (kg)</label><input id="measurementWeight" type="number" inputmode="decimal" min="15" max="200" step="0.1" required></div><div class="field"><label for="measurementDate">Date de la mesure</label><input id="measurementDate" type="date" required></div><div class="measurement-form-actions"><button type="submit" class="primary">Enregistrer</button><button type="button" id="cancelMeasurementBtn">Annuler</button></div><p id="measurementMessage" class="form-message" role="status"></p></form>
     ${table(['Date','Taille','Poids','Actions'],rows,'Aucune mesure physique enregistrée.')}`;
   }
-  function renderOverview(summary){
+  function renderOverview(summary, matchMode){
     const actionMax = Math.max(1, ...Object.values(summary.actions));
     return `<section class="player-sheet">
       <nav class="sheet-tabs" aria-label="Sections fiche">
@@ -208,7 +208,7 @@
       </section>
       <section class="sheet-grid">
         <article id="presences" class="panel stat-section wide sheet-section" data-sheet-section="presences" hidden><h2>Présences</h2>${renderAttendanceSummary(summary)}${renderAttendanceTable(summary.attendance)}</article>
-        <article id="matchs" class="panel stat-section wide sheet-section" data-sheet-section="matchs" hidden><h2>Matchs</h2>${renderMatchSummary(summary)}</article>
+        <article id="matchs" class="panel stat-section wide sheet-section" data-sheet-section="matchs" hidden><h2>Matchs</h2>${renderMatchSummary(summary, matchMode)}</article>
         <article id="technique" class="panel stat-section wide sheet-section" data-sheet-section="technique" hidden><h2>Tests techniques</h2>${summary.technicalTests.length ? renderTechnicalTests(summary.technicalTests) : '<div class="empty-state">Aucun test technique sur cette période.</div>'}</article>
         <article id="athletique" class="panel stat-section wide sheet-section" data-sheet-section="athletique" hidden><h2>Tests athlétiques</h2>${summary.physicalTests.length ? renderPhysicalTests(summary.physicalTests) : '<div class="empty-state">Aucun test athlétique sur cette période.</div>'}</article>
         <article id="donnees-physiques" class="panel stat-section wide sheet-section" data-sheet-section="donnees-physiques" hidden><h2>Données physiques</h2>${renderMeasurements(summary)}</article>
@@ -289,15 +289,34 @@
     }, {})).sort((a,b) => b[1] - a[1]);
     return table(['Action','Total'], grouped.map(([label,total]) => `<tr><td>${esc(label)}</td><td>${esc(total)}</td></tr>`), 'Aucune statistique match sur cette période.');
   }
-  function renderMatchSummary(summary={}){
+  function matchActionCells(summary, mode){
     const stats = summary.matchSummary || {};
-    if(!stats.matches) return '<div class="empty-state">Aucune donnée individuelle de match sur cette période.</div>';
-    const actions = [
+    const gb = summary.goalkeeper;
+    const available = value => gb.usable ? value : 'N/D';
+    const faced = gb ? gb.saves + gb.goals : 0;
+    const actions = mode === 'goalkeeper' && gb?.matches ? [
+      ['Arrêts gardien', available(gb.saves)], ['Buts encaissés', available(gb.goals)],
+      ['Tirs cadrés subis', available(faced)], ['Tirs non cadrés subis', available(gb.wide)],
+      ["Taux d’arrêts", faced ? `${Math.round(100 * gb.saves / faced)} %` : 'N/D'],
+      ['Clean sheets', gb.cleanSheetEligible ? gb.cleanSheets : 'N/D'],
+      ['Matchs gardienne', gb.matches], ['Temps de jeu GB', formatDuration(gb.seconds)],
+      ['Arrêts / match', gb.usable ? (gb.saves / gb.usable).toFixed(1) : 'N/D'],
+      ['Buts encaissés / match', gb.usable ? (gb.goals / gb.usable).toFixed(1) : 'N/D']
+    ] : [
       ['Buts', stats.but || 0], ['Passes décisives', stats.passe || 0], ['Tirs cadrés', stats.tirCadre || 0],
       ['Tirs non cadrés', stats.tirNonCadre || 0], ['Centres', stats.centre || 0], ['Progressions', stats.progression || 0],
       ['Entrées dans les 20 m', stats.entree20 || 0], ['Récupérations', stats.recup || 0],
       ['Duels gagnés', stats.duelWon || 0], ['Duels perdus', stats.duelLost || 0]
     ];
+    return actions.map(([label,value]) => `<span><b>${esc(value)}</b>${esc(label)}</span>`).join('');
+  }
+  function renderMatchSummary(summary={}, mode='field'){
+    const stats = summary.matchSummary || {};
+    if(!stats.matches) return '<div class="empty-state">Aucune donnée individuelle de match sur cette période.</div>';
+    const gb = summary.goalkeeper;
+    const selector = gb?.matches ? `<select data-match-indicator-mode aria-label="Mode des indicateurs cumulés">${option('field','Joueuse de champ',mode)}${option('goalkeeper','Gardienne',mode)}</select>` : '';
+    const coverage = gb?.matches && (gb.usable < gb.matches || gb.cleanSheetEligible < gb.usable)
+      ? `<small data-match-indicator-coverage ${mode === 'goalkeeper' ? '' : 'hidden'}>${gb.usable}/${gb.matches} matchs exploitables${gb.cleanSheetEligible < gb.usable ? ` · ${gb.cleanSheetEligible} pour les clean sheets` : ''}</small>` : '';
     const positions = Object.entries(stats.positionSeconds || {}).sort((a,b) => b[1] - a[1]);
     const maxPosition = Math.max(1, ...positions.map(([,seconds]) => Number(seconds) || 0));
     const history = (stats.history || []).map(row => `<tr><td>${esc(formatDate(row.date))}</td><td>${esc(row.opponent)}</td><td>${esc(row.matchTypeLabel || 'Non renseigné')}</td><td>${esc(row.score)}</td><td>${esc(formatDuration(row.seconds))}</td><td>${esc(Object.entries(row.positions || {}).sort((a,b) => b[1] - a[1]).map(([position,seconds]) => `${position} ${formatDuration(seconds)}`).join(' · ') || '-')}</td><td>${esc(row.but)}</td><td>${esc(row.passe)}</td><td>${esc(row.tirCadre)}</td><td>${esc(row.recup)}</td></tr>`);
@@ -310,7 +329,7 @@
       <article class="match-summary-highlight"><span>Passes décisives</span><b>${esc(stats.passe || 0)}</b></article>
     </div>
     <div class="match-summary-grid">
-      <section class="match-summary-block"><h3>Indicateurs cumulés</h3><div class="match-action-grid">${actions.map(([label,value]) => `<span><b>${esc(value)}</b>${esc(label)}</span>`).join('')}</div></section>
+      <section class="match-summary-block"><h3>Indicateurs cumulés</h3>${selector}<div class="match-action-grid">${matchActionCells(summary, mode)}</div>${coverage}</section>
       <section class="match-summary-block"><h3>Temps par poste</h3><div class="match-position-list">${positions.length ? positions.map(([position,seconds]) => `<div><b>${esc(position)}</b><span><i style="width:${Math.round((Number(seconds) || 0) / maxPosition * 100)}%"></i></span><strong>${esc(formatDuration(seconds))}</strong></div>`).join('') : '<div class="empty-state">Aucun temps par poste enregistré.</div>'}</div></section>
     </div>
     <section class="match-history"><h3>Détail par match</h3>${table(['Date','Adversaire','Type','Score','Temps','Postes','Buts','PD','Tirs C.','Récup.'], history, 'Aucun match sur cette période.')}</section>`;
@@ -447,5 +466,5 @@
     const candidates = filteredPlayers(state);
     return `<section class="panel"><h2>Comparaison entre joueuses</h2><div class="notice">Période utilisée : ${esc(Filters.periodFromState(state).label)}</div><div class="compare-picker">${candidates.map(p => `<label class="compare-choice"><input type="checkbox" data-compare-player value="${esc(p.playerId)}" ${selected.has(p.playerId) ? 'checked' : ''}> <span>${esc(Data.displayName(p))}</span></label>`).join('')}</div><table class="compare-table"><thead><tr><th>Joueuse</th><th>Présence</th><th>Charge</th><th>Matchs</th><th>Tests athlétiques</th><th>Blessures</th></tr></thead><tbody>${rows.length ? rows.map(row => `<tr><td>${esc(Data.displayName(row.player))}</td><td>${row.summary.kpis.presenceRate}%</td><td>${row.summary.kpis.minutes} min</td><td>${row.summary.kpis.matches}</td><td>${row.summary.physicalTests.length}</td><td>${row.summary.kpis.injuries}</td></tr>`).join('') : '<tr><td colspan="6">Sélectionne une ou plusieurs joueuses.</td></tr>'}</tbody></table></section>`;
   }
-  global.PlayerProfileRender = {esc, renderControls, renderIdentity, renderKpis, renderOverview, renderEvents, renderTechnicalTests, renderPhysicalTests, renderSeasonCompare, renderPlayerCompare};
+  global.PlayerProfileRender = {esc, renderControls, renderIdentity, renderKpis, renderOverview, matchActionCells, renderEvents, renderTechnicalTests, renderPhysicalTests, renderSeasonCompare, renderPlayerCompare};
 })(window);
