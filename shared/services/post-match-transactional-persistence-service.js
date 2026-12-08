@@ -83,6 +83,47 @@
     return normalized;
   }
 
+  function buildGoalkeeperSummary(match, reconciliation){
+    if(!reconciliation.nextEventsComplete) return null;
+    const events = [...reconciliation.added.map(row => row.event), ...reconciliation.modified.map(row => row.after),
+      ...reconciliation.unchanged.map(row => row.event)]
+      .filter(event => !event.deleted && !event.deletedAt && !event.obsolete && !event.supersededBy);
+    if(!events.some(event => event.matchEventType === 'goalkeeper-start')) return null;
+    const keepers = Object.values(match.players || {}).flatMap(row => {
+      const id = row.playerId || row.playerSnapshot?.playerId;
+      const seconds = Number((row.positionSeconds || row.positions)?.GB);
+      return id && seconds > 0 ? [{id, seconds, saves:0, wide:0, goals:0}] : [];
+    });
+    const byId = new Map(keepers.map(row => [row.id, row]));
+    const keys = {tirCadreAdv:'saves', tirNonCadreAdv:'wide', butAdv:'goals'};
+    const counts = {saves:0, wide:0, goals:0};
+    const unattributed = new Set();
+    for(const event of events){
+      if(event.player !== 'Adversaire' || !Object.hasOwn(keys, event.key)) continue;
+      const key = keys[event.key];
+      counts[key]++;
+      const keeper = byId.get(event.goalkeeperPlayerId);
+      if(keeper && Number.isSafeInteger(event.eventOrder) && event.eventOrder > 0) keeper[key]++;
+      else unattributed.add(key);
+    }
+    const opp = match.opp || match.opponent;
+    const coherent = key => opp?.[key] === counts[keys[key]] && !unattributed.has(keys[key]);
+    const elapsed = match.elapsed;
+    const totalTime = keepers.reduce((sum, row) => sum + row.seconds, 0);
+    const validTime = Number.isSafeInteger(elapsed) && elapsed > 0 && byId.size === keepers.length &&
+      keepers.every(row => Number.isSafeInteger(row.seconds)) && totalTime <= elapsed;
+    const last = events.reduce((latest, event) =>
+      Number(event.eventOrder) > Number(latest?.eventOrder || 0) ? event : latest, null);
+    return {
+      version:1, eventsRevision:match.eventsRevision, revision:match.revision,
+      elapsed, score:match.scoreThem ?? null,
+      totals:[opp?.tirCadreAdv ?? null, opp?.tirNonCadreAdv ?? null, opp?.butAdv ?? null],
+      keepers, shotsComplete:validTime && Object.keys(keys).every(coherent),
+      goalsComplete:validTime && coherent('butAdv') && match.scoreThem === counts.goals,
+      finished:match.matchEnded !== false && last?.system === true && last.action === 'Fin du match' &&
+        last.t === String(Math.floor(elapsed / 60)).padStart(2,'0') + ':' + String(elapsed % 60).padStart(2,'0')
+    };
+  }
   function normalizeEvent(event, matchId, matchSnapshot, serverTimestamp){
     const eventId = Persistence.eventIdentifier(event);
     return {
@@ -239,6 +280,14 @@
           deletionStrategy:input.deletionStrategy || 'PHYSICAL',
           nextEventsComplete:input.nextEventsComplete === true
         });
+        for(const {before, after} of reconciliation.modified){
+          if(!Object.hasOwn(before, 'goalkeeperPlayerId') || before.system) continue;
+          if(['key','action','player','t','ts','eventOrder'].some(key => before[key] !== after[key])){
+            after.goalkeeperPlayerId = null;
+          }else{
+            after.goalkeeperPlayerId = before.goalkeeperPlayerId;
+          }
+        }
         const writes = 1 + reconciliation.added.length + reconciliation.modified.length + reconciliation.removed.length;
         if(writes > MAX_TRANSACTION_WRITES){
           return failure('TRANSACTION_TOO_LARGE', `La sauvegarde exige ${writes} ecritures, au-dela de la limite de ${MAX_TRANSACTION_WRITES}.`, {writes});
@@ -246,6 +295,8 @@
 
         const timestamp = firestore.serverTimestamp();
         const canonicalMatch = normalizedMatchSnapshot({...remoteMatch,...input.matchSnapshot}, matchId, comparison.nextRevision, nextEventsRevision, timestamp);
+        const goalkeeperSummary = buildGoalkeeperSummary(canonicalMatch, reconciliation);
+        if(goalkeeperSummary || Object.hasOwn(canonicalMatch, 'goalkeeperSummary')) canonicalMatch.goalkeeperSummary = goalkeeperSummary;
         assertDocumentSize('Le snapshot du match', canonicalMatch);
         const eventWrites = [...reconciliation.added, ...reconciliation.modified].map(change => {
           const source = change.event || change.after;

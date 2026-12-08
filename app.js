@@ -5320,7 +5320,8 @@ async function matchListFromFirestore(filters={}){
     const matchId = match.matchId || match.id;
     const events = [...new Map((eventsByMatch.get(String(matchId)) || []).map(event => [event.eventId || event.id, {...event, matchId}])).values()];
     if(events.length){
-      events.sort((a,b) => (Number(a.ts || a.t || a.minute) || 0) - (Number(b.ts || b.t || b.minute) || 0));
+      events.sort((a,b) => ((Number(a.ts || a.t || a.minute) || 0) - (Number(b.ts || b.t || b.minute) || 0))
+        || ((Number(a.eventOrder) || 0) - (Number(b.eventOrder) || 0)));
       match.log = events;
       match.events = events;
     }else{
