@@ -85,3 +85,11 @@ for(const [selection, expected] of [[null,types],[types,types],[['championship']
 assert.equal((window.PlayerProfileRender.renderMatchSummary(full, 'goalkeeper').match(/aria-pressed=/g) || []).length, 2);
 assert.match(window.PlayerProfileRender.renderMatchSummary(full, 'goalkeeper'), /data-match-indicator-mode="goalkeeper" aria-pressed="true"/);
 assert.doesNotMatch(window.PlayerProfileRender.renderMatchSummary(summarize([field])), /data-match-indicator-mode/);
+vm.runInNewContext(fs.readFileSync('pages/player-profile/playerProfileRender.js', 'utf8'), {window});
+const filterMarkup = window.PlayerProfileRender.renderMatchTypeFilter(fixtures, ['futsal']);
+assert.doesNotMatch(filterMarkup, /<(details|summary)\b/);
+assert.match(filterMarkup, /<label><input type="checkbox" data-match-type value="futsal" checked> Futsal<\/label>/);
+assert.match(filterMarkup, /<label><input type="checkbox" data-match-type value="" > Non renseigné<\/label>/);
+assert.equal((filterMarkup.match(/\bchecked\b/g) || []).length, 1);
+assert.equal((window.PlayerProfileRender.renderMatchTypeFilter(fixtures, []).match(/\bchecked\b/g) || []).length, 0);
+assert.equal((window.PlayerProfileRender.renderMatchTypeFilter(fixtures).match(/\bchecked\b/g) || []).length, 6);

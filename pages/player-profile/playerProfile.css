@@ -123,6 +123,10 @@ button.danger{color:var(--red);border-color:#fecaca;background:#fff5f5}
 .match-action-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
 .match-action-grid span{display:flex;align-items:center;justify-content:space-between;gap:8px;border:1px solid rgba(29,153,91,.16);border-radius:8px;background:var(--mint);padding:8px;color:var(--muted);font-size:11px;font-weight:900}
 .match-action-grid b{color:var(--deep);font-size:16px}
+.match-type-heading{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;column-gap:12px}
+[data-match-types]{display:flex;flex-wrap:wrap;gap:0 10px;margin-bottom:8px}
+[data-match-types] label{display:inline-flex;align-items:center;gap:5px;min-height:32px;cursor:pointer;letter-spacing:0;text-transform:none}
+[data-match-types] input[type="checkbox"]{width:17px;height:17px;flex:none;margin:0;padding:0;accent-color:var(--green)}
 .match-indicator-modes{display:flex;gap:7px;margin-bottom:7px}
 .match-indicator-modes button{font:inherit;color:var(--deep);background:var(--mint);border:1px solid rgba(29,153,91,.25);border-radius:8px;padding:6px 9px}
 .match-indicator-modes button[aria-pressed="true"]{background:var(--deep);color:#fff}

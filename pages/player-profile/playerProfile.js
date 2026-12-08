@@ -295,9 +295,11 @@
       const coverage = block.querySelector('[data-match-indicator-coverage]');
       if(coverage) coverage.hidden = mode !== 'goalkeeper';
     });
-    matchBlock?.querySelector('[data-match-types]').addEventListener('change', event => {
-      const all = matchBlock.querySelector('[data-match-all]');
-      const options = [...matchBlock.querySelectorAll('[data-match-type]')];
+    const typeGroup = matchBlock?.querySelector('[data-match-types]');
+    const all = typeGroup?.querySelector('[data-match-all]');
+    const options = typeGroup ? [...typeGroup.querySelectorAll('[data-match-type]')] : [];
+    if(all) all.indeterminate = !all.checked && options.some(item => item.checked);
+    typeGroup?.addEventListener('change', event => {
       if(event.target === all) options.forEach(item => { item.checked = all.checked; });
       all.checked = options.every(item => item.checked);
       all.indeterminate = !all.checked && options.some(item => item.checked);
