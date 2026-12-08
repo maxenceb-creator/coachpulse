@@ -66,6 +66,47 @@ async function initialize(mock, overrides={}){
 const tests = [];
 function test(name, callback){ tests.push([name, callback]); }
 
+test('goalkeeper summary reconciles multiple rotations and survives persistence', async () => {
+  const mock = mockFirestore();
+  const actions = [
+    ['a','tirCadreAdv'], ['a','tirCadreAdv'], ['a','tirNonCadreAdv'],
+    ['b','tirCadreAdv'], ['b','tirCadreAdv'], ['b','tirCadreAdv'], ['b','butAdv'],
+    ['b','tirNonCadreAdv'], ['b','tirNonCadreAdv'], ['a','tirCadreAdv'],
+    ['b','tirCadreAdv'], ['b','tirCadreAdv'], ['b','butAdv'], ['b','tirNonCadreAdv']
+  ];
+  const nextEvents = [
+    {eventId:'start', eventOrder:1, system:true, matchEventType:'goalkeeper-start', goalkeeperPlayerId:'a'},
+    ...actions.map(([goalkeeperPlayerId,key], i) => ({eventId:`shot-${i}`, eventOrder:i+2, player:'Adversaire', key, goalkeeperPlayerId})),
+    {eventId:'end', eventOrder:16, system:true, action:'Fin du match', t:'30:00'}
+  ];
+  const matchSnapshot = {...baseMatch, elapsed:1800, scoreThem:2,
+    opp:{tirCadreAdv:8, tirNonCadreAdv:4, butAdv:2},
+    players:{A:{playerId:'a', seconds:900, positionSeconds:{GB:900}}, B:{playerId:'b', seconds:900, positionSeconds:{GB:900}}}};
+  const input = {matchSnapshot, nextEvents, nextEventsComplete:true};
+  assert.equal((await save(mock, input)).ok, true);
+  const summary = mock.store.match.goalkeeperSummary;
+  assert.deepEqual(summary.keepers, [
+    {id:'a', seconds:900, saves:3, wide:1, goals:0},
+    {id:'b', seconds:900, saves:5, wide:3, goals:2}
+  ]);
+  assert.equal(summary.shotsComplete, true);
+  assert.equal(summary.goalsComplete, true);
+  assert.equal(summary.finished, true);
+  assert.equal(mock.store.events.get('shot-0').goalkeeperPlayerId, 'a');
+  assert.equal(mock.store.events.get('shot-0').eventOrder, 2);
+  assert.equal((await save(mock, {...input, expectedRevision:1, expectedEventsRevision:1})).ok, true);
+  assert.equal(mock.store.match.goalkeeperSummary.eventsRevision, 2);
+  assert.equal(mock.store.events.size, nextEvents.length);
+  const corrected = nextEvents.map(event => event.eventId === 'shot-0' ? {...event, t:'12:00'} : event);
+  assert.equal((await save(mock, {...input, nextEvents:corrected, expectedRevision:2, expectedEventsRevision:2})).ok, true);
+  assert.equal(mock.store.events.get('shot-0').goalkeeperPlayerId, null);
+  assert.equal(mock.store.match.goalkeeperSummary.shotsComplete, false);
+  assert.equal(mock.store.match.goalkeeperSummary.goalsComplete, true);
+  assert.equal((await save(mock, {...input, nextEvents:corrected, nextEventsComplete:false,
+    expectedRevision:3, expectedEventsRevision:3})).ok, true);
+  assert.equal(mock.store.match.goalkeeperSummary, null);
+});
+
 test('premiere ecriture versionnee', async () => {
   const mock = mockFirestore();
   const result = await save(mock);

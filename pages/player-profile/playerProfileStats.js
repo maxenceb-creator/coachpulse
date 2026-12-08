@@ -147,6 +147,28 @@
       total.matches++;
       total.seconds += gb;
       const elapsed = n(match.elapsed);
+      if(Object.hasOwn(match, 'goalkeeperSummary')){
+        const summary = match.goalkeeperSummary;
+        const id = keeper.playerId || keeper.playerSnapshot?.playerId;
+        const row = Array.isArray(summary?.keepers) && summary.keepers.find(item => item?.id === id);
+        const opp = match.opp || match.opponent;
+        if(!row || summary.version !== 1 || summary.revision !== match.revision ||
+          summary.eventsRevision !== match.eventsRevision || summary.elapsed !== match.elapsed ||
+          summary.score !== (match.scoreThem ?? null) || row.seconds !== gb ||
+          ![row.saves, row.goals, row.wide].every(value => Number.isSafeInteger(value) && value >= 0) ||
+          JSON.stringify(summary.totals) !== JSON.stringify([opp?.tirCadreAdv ?? null, opp?.tirNonCadreAdv ?? null, opp?.butAdv ?? null])) continue;
+        if(summary.shotsComplete){
+          total.usable++;
+          total.saves += row.saves;
+          total.goals += row.goals;
+          total.wide += row.wide;
+        }
+        if(summary.finished && summary.goalsComplete && match.matchEnded !== false && elapsed > 0){
+          total.cleanSheetEligible++;
+          if(gb * 4 >= elapsed && row.goals === 0) total.cleanSheets++;
+        }
+        continue;
+      }
       const otherPosition = Object.entries(positions).some(([position, seconds]) => position !== 'GB' && n(seconds) > 0);
       const otherKeeper = Object.entries(match.players || {}).some(([name, row]) =>
         name !== keeper.playerName && n((row?.positionSeconds || row?.positions)?.GB) > 0);

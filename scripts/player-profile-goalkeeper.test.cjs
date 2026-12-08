@@ -70,6 +70,26 @@ assert.equal(summarize([field, match()]).goalkeeper.mainPosition, 'DC');
 assert.equal(summarize([match(), match({team:'U13 A'}), match({season:'2025-2026'})],
   {team:'U11 A', season:'2026-2027'}).goalkeeper.matches, 1);
 console.log('Goalkeeper calculations and indicator cells passed.');
+const tracked = match({
+  revision:2, eventsRevision:2, elapsed:1200,
+  players:{A:{playerId:'a', seconds:300, positionSeconds:{GB:300}}},
+  goalkeeperSummary:{version:1, revision:2, eventsRevision:2, elapsed:1200, score:2,
+    totals:[8,5,2], shotsComplete:true, goalsComplete:true, finished:true,
+    keepers:[{id:'a', seconds:300, saves:3, wide:1, goals:0}]}
+});
+const trackedResult = summarize([tracked]).goalkeeper;
+assert.equal(trackedResult.cleanSheets, 1);
+assert.equal(trackedResult.saves, 3);
+assert.deepEqual(summarize([tracked], {}, 'a', [end]).goalkeeper, trackedResult);
+const below = {...tracked, elapsed:1201, goalkeeperSummary:{...tracked.goalkeeperSummary, elapsed:1201}};
+assert.equal(summarize([below]).goalkeeper.cleanSheets, 0);
+for(const patch of [{revision:3}, {eventsRevision:3}, {scoreThem:0}, {elapsed:1300},
+  {opp:{...tracked.opp,tirCadreAdv:9}},
+  {players:{A:{playerId:'a',seconds:301,positionSeconds:{GB:301}}}},
+  {goalkeeperSummary:null}]){
+  assert.equal(summarize([{...tracked, ...patch}]).goalkeeper.usable, 0);
+}
+assert.equal(summarize([{...tracked,matchEnded:false}]).goalkeeper.cleanSheetEligible,0);
 
 window.PlayerProfileData.text = value => String(value || '');
 window.PlayerProfileData.currentSeason = () => '2026-2027';
