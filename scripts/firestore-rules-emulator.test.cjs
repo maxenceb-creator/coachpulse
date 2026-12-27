@@ -928,6 +928,27 @@ async function main() {
       matchId:'new-admin-match', teamId:'team-u13-a', teamIds:['team-u13-a'], revision:1, eventsRevision:0
     }));
     process.stdout.write('Checking missing match event reads in atomic first-match transactions\n');
+    for(const [suffix, writer, allowed] of [['admin',adminDb,true],['adjoint',realAssistantDb,true],['foreign',realAssistantDb,false]]){
+      const matchId = `goalkeeper-contract-${suffix}`;
+      const teamId = allowed ? 'team-u11-a' : 'team-u13-a';
+      const matchRef = doc(writer,'matches',matchId);
+      const shot = doc(writer,'matchEvents',matchId+'-shot');
+      const transition = doc(writer,'matchEvents',matchId+'-transition');
+      const batch = writeBatch(writer);
+      batch.set(matchRef,{matchId,teamId,teamIds:[teamId],revision:1,eventsRevision:1,
+        goalkeeperSummary:{version:1,revision:1,eventsRevision:1}});
+      batch.set(shot,{eventId:shot.id,matchId,teamId,key:'tirCadreAdv',goalkeeperPlayerId:'fixture-gb',eventOrder:1});
+      batch.set(transition,{eventId:transition.id,matchId,teamId,matchEventType:'goalkeeper-change',
+        previousGoalkeeperPlayerId:'fixture-gb',goalkeeperPlayerId:'fixture-next',eventOrder:2});
+      if(!allowed){await assertFails(batch.commit());continue;}
+      await assertSucceeds(batch.commit());
+      assert.equal((await assertSucceeds(getDoc(matchRef))).data().goalkeeperSummary.version,1);
+      const edit = writeBatch(writer);
+      edit.update(matchRef,{revision:2,eventsRevision:2});
+      edit.update(shot,{goalkeeperPlayerId:null});
+      edit.delete(transition);
+      await assertSucceeds(edit.commit());
+    }
     const createFirstMatchInTransaction = (transactionDb, suffix, eventCount, overrides = {}) => runTransaction(transactionDb, async transaction => {
       const matchId = `transaction-match-${suffix}`;
       const eventRefs = Array.from({length:eventCount}, (_value, index) =>

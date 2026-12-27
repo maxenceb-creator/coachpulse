@@ -141,7 +141,7 @@ function firestoreHarness() {
           delete: ref => pending.push({type:'delete',ref})
         };
         const result = await callback(transaction);
-        if(result?.ok) pending.forEach(write => {
+        if(result?.ok !== false) pending.forEach(write => {
           writes.push(write);
           if(write.type === 'delete') documents.delete(write.ref);
           else documents.set(write.ref,write.options?.merge?{...documents.get(write.ref),...write.value}:{...write.value});
@@ -164,6 +164,198 @@ async function test(name, callback) {
 }
 
 async function main() {
+  await test('pointer drag onto GB keeps the goalkeeper transition after undo', () => {
+    const h = matchHarness();
+    const handlers = {};
+    const slot = Object.assign(fakeNode(), {
+      dataset:{}, offsetWidth:40, offsetHeight:40, offsetLeft:0, offsetTop:0,
+      addEventListener:(name, fn)=>{handlers[name]=fn;},
+      getBoundingClientRect:()=>({left:0,top:0,width:40,height:40}),
+      cloneNode:()=>Object.assign(fakeNode(),{remove(){},removeAttribute(){},setAttribute(){}})
+    });
+    const target = Object.assign(fakeNode(),{dataset:{pos:'GB',name:'TEST ALICE'}});
+    target.classList.add('player');
+    const doc = h.sandbox.document;
+    doc.createElement = ()=>slot;
+    doc.elementFromPoint = ()=>({closest:()=>target});
+    doc.body.appendChild = ()=>{};
+    for(const id of ['pitch','matchBench']){
+      h.getNode(id).appendChild = ()=>{};
+      h.getNode(id).getBoundingClientRect = ()=>({left:0,top:0,width:400,height:400});
+    }
+    h.run("copyDragAppearance=()=>{};startMatch();recordAdvAction('tirCadreAdv',4)");
+    function drag(code){
+      h.run(code);
+      const event = {pointerId:1,pointerType:'touch',clientX:0,clientY:0,preventDefault(){},stopPropagation(){}};
+      handlers.pointerdown(event);
+      handlers.pointermove({...event,clientX:100,clientY:100});
+      handlers.pointerup({...event,clientX:100,clientY:100});
+    }
+    drag("addSlot('Banc',ROSTER[2],0,0,true)");
+    h.run("recordAdvAction('tirCadreAdv',4)");
+    target.dataset.name = 'TEST CLEO';
+    drag("addSlot('BU',ROSTER[1],0,0,false)");
+    h.run("recordAdvAction('butAdv',4);undo()");
+    const log = h.state().log;
+    assert.deepEqual(log.map(e=>e.goalkeeperPlayerId),[
+      'fixture-player-0','fixture-player-0','fixture-player-2','fixture-player-2','fixture-player-1'
+    ]);
+    assert.deepEqual(log.map(e=>e.eventOrder),[1,2,3,4,5]);
+    assert.equal(h.state().lineup.GB,'TEST BEA');
+    assert.equal(h.state().opp.butAdv,0);
+    assert.equal(log.at(-1).matchEventType,'goalkeeper-change');
+  });
+  await test('goalkeeper changes through lineup controls preserve ordered attribution', async () => {
+    const h = matchHarness();
+    h.run("startMatch();changePlayerPosition(ROSTER[1],'GB');recordAdvAction('butAdv',4)");
+    assert.equal(h.state().log.at(-1).goalkeeperPlayerId,'fixture-player-1');
+    assert.equal(h.state().log.at(-2).matchEventType,'goalkeeper-change');
+    for(const format of ['5','8','11']){
+      h.getNode('format').value = format;
+      h.run('updateFormat();recordAdvAction("tirCadreAdv",4)');
+      assert.equal(h.state().log.at(-1).goalkeeperPlayerId,'fixture-player-0');
+      const before = h.state().log.filter(e=>e.matchEventType==='goalkeeper-change').length;
+      h.run('quickSystemChange(SYSTEMS[state.format][1]);recordAdvAction("tirNonCadreAdv",4)');
+      assert.equal(h.state().log.at(-1).goalkeeperPlayerId,'fixture-player-0');
+      assert.equal(h.state().log.filter(e=>e.matchEventType==='goalkeeper-change').length,before);
+    }
+    h.run('state.savedMatches.push(snapshotCurrentMatch())');
+    const previous = h.state().savedMatches[0].log;
+    await h.run('restoreSavedMatch(state.savedMatches[0].id)');
+    assert.deepEqual(h.state().log,previous);
+    const ordered = previous.filter(event=>event.eventOrder);
+    assert.ok(ordered.every((event,index)=>!index || event.eventOrder>ordered[index-1].eventOrder));
+  });
+  await test('live goalkeeper rotations round-trip through persistence and player profile', async () => {
+    const h = matchHarness(), cloud = firestoreHarness();
+    h.sandbox.parent.CoachPulseCentralData = cloud.sandbox;
+    h.run(`startMatch();
+      const play = seconds => {for(let i=0;i<seconds;i++) tick();};
+      const shot = (key, count) => {for(let i=0;i<count;i++) recordAdvAction(key,4);};
+      play(600);shot('tirCadreAdv',2);shot('tirNonCadreAdv',1);
+      movePlayer(ROSTER[2],'Banc','GB');
+      play(600);shot('tirCadreAdv',3);shot('butAdv',1);shot('tirNonCadreAdv',2);
+      movePlayer(ROSTER[0],'Banc','GB');
+      play(300);shot('tirCadreAdv',1);
+      movePlayer(ROSTER[2],'Banc','GB');
+      play(300);shot('tirCadreAdv',2);shot('butAdv',1);shot('tirNonCadreAdv',1);
+      finishMatch();saveCurrentMatch();`);
+    assert.equal(await h.run('syncSavedMatch(state.savedMatches[0])'), true);
+    const window = {PlayerProfileFilters:{filterRows:rows=>rows,dateOf:row=>row.date || ''}};
+    for(const name of ['Stats','Render']) vm.runInNewContext(read(`pages/player-profile/playerProfile${name}.js`), {window});
+    const reload = () => cloud.sandbox.matchListFromFirestore({teamId:'team-u13-a'});
+    const storedEvents = [...cloud.documents].filter(([key])=>key.startsWith('matchEvents/'));
+    for(const [key] of storedEvents) cloud.documents.delete(key);
+    for(const [key,event] of storedEvents.reverse()) cloud.documents.set(key,{...event,ts:1700000000000});
+    const [match] = await reload();
+    assert.deepEqual(Array.from(match.log,e=>e.eventOrder), h.state().log.map(e=>e.eventOrder));
+    assert.deepEqual(Array.from(match.log,e=>e.eventId), h.state().log.map(e=>e.eventId));
+    assert.equal(match.eventsRevision, 1);
+    const summary = (match, id, events) => window.PlayerProfileStats.summarize({playerId:id},
+      new Proxy({matches:[match],matchCompletionEvents:events},{get:(target,key)=>target[key] || []}),{filters:{}});
+    for(const [id, saves, goals, wide, clean, rate, duration] of [
+      ['fixture-player-0',3,0,1,1,100,900], ['fixture-player-2',5,2,3,0,71,900]
+    ]){
+      const result = summary(match,id,[]);
+      assert.deepEqual(result.goalkeeper, summary(match,id,match.log).goalkeeper);
+      const g = result.goalkeeper;
+      assert.deepEqual([g.seconds,g.saves,g.goals,g.wide,g.cleanSheets,g.matches,g.usable],
+        [duration,saves,goals,wide,clean,1,1]);
+      const values = [...window.PlayerProfileRender.matchActionCells(result,'goalkeeper').matchAll(/<b>(.*?)<\/b>/g)].map(m=>m[1]);
+      assert.deepEqual(values, [saves,goals,saves+goals,wide,`${rate} %`,clean,1,'15:00',saves.toFixed(1),goals.toFixed(1)].map(String));
+    }
+    const shot = match.log.find(event=>event.key==='tirCadreAdv');
+    shot.t = '11:00';
+    await cloud.sandbox.matchSavePostMatchTransactional(match,{nextEventsComplete:true});
+    const [corrected] = await reload();
+    assert.equal(corrected.eventsRevision, 2);
+    assert.equal(corrected.log.find(event=>event.eventId===shot.eventId).goalkeeperPlayerId,null);
+    assert.equal(summary(corrected,'fixture-player-0',[]).goalkeeper.usable,0);
+    assert.equal(summary(corrected,'fixture-player-0',[]).goalkeeper.cleanSheets,1);
+    const saved = structuredClone([...cloud.documents]);
+    const checkInvalid = async () => {
+      const [reloaded] = await reload();
+      assert.equal(summary(reloaded,'fixture-player-0',[]).goalkeeper.usable,0);
+      assert.equal(summary(reloaded,'fixture-player-0',[]).goalkeeper.cleanSheetEligible,0);
+    };
+    const matchKey = 'matches/'+match.matchId;
+    const initial = {...saved.find(([key])=>key===matchKey)[1], ...match};
+    for(const key of ['tirCadreAdv','butAdv']){
+      const event = match.log.find(row=>row.key===key);
+      cloud.documents.set(matchKey,initial);
+      await cloud.sandbox.matchEventMergeWithRevision(event.eventId,{goalkeeperPlayerId:'fixture-player-2'});
+      await checkInvalid();
+    }
+    if(process.env.COACHPULSE_LEGACY_MATCH_SERVICE){
+      const previousService = cloud.sandbox.CoachPulsePostMatchTransactionalPersistence;
+      cloud.sandbox.CoachPulsePostMatchTransactionalPersistence = require(process.env.COACHPULSE_LEGACY_MATCH_SERVICE);
+      for(const mutate of [
+        draft=>{draft.scoreThem++;},
+        draft=>{draft.opp.tirCadreAdv++;},
+        draft=>{Object.values(draft.players).find(row=>row.positionSeconds?.GB).positionSeconds.GB--;},
+        draft=>{draft.elapsed++;},
+        draft=>{draft.log.pop();},
+        draft=>{draft.log.find(event=>event.key==='butAdv').goalkeeperPlayerId='fixture-player-0';}
+      ]){
+        cloud.documents.clear();
+        for(const [key,value] of saved) cloud.documents.set(key,structuredClone(value));
+        cloud.documents.set(matchKey,structuredClone(initial));
+        const [draft] = await reload();
+        mutate(draft);
+        await cloud.sandbox.matchSavePostMatchTransactional(draft,{nextEventsComplete:true});
+        assert.equal(cloud.documents.get(matchKey).goalkeeperSummary.eventsRevision,1);
+        await checkInvalid();
+      }
+      cloud.sandbox.CoachPulsePostMatchTransactionalPersistence = previousService;
+      console.log('Legacy writer invalidation: six cases passed');
+    }
+    for(const strategy of ['PHYSICAL','LOGICAL']){
+      cloud.documents.clear();
+      for(const [key,value] of saved) cloud.documents.set(key,structuredClone(value));
+      const [draft] = await reload();
+      const removed = draft.log.find(event=>event.key==='butAdv');
+      draft.log = draft.log.filter(event=>event.eventId!==removed.eventId);
+      draft.opp.butAdv--;
+      draft.scoreThem--;
+      await cloud.sandbox.matchSavePostMatchTransactional(draft,{nextEventsComplete:true,deletionStrategy:strategy});
+      const [reloaded] = await reload();
+      assert.equal(summary(reloaded,'fixture-player-2',[]).goalkeeper.cleanSheetEligible,1);
+      assert.equal(reloaded.goalkeeperSummary.keepers.find(row=>row.id==='fixture-player-2').goals,1);
+      assert.equal(cloud.documents.get('matchEvents/'+removed.eventId)?.deleted,strategy==='LOGICAL'?true:undefined);
+    }
+    cloud.documents.clear();
+    for(const [key,value] of saved) cloud.documents.set(key,structuredClone(value));
+    const [replacement] = await reload();
+    const original = replacement.log.find(event=>event.key==='butAdv');
+    replacement.log = replacement.log.map(event=>event===original
+      ? {...event,eventId:'replacement-goal',goalkeeperPlayerId:null} : event);
+    await cloud.sandbox.matchSavePostMatchTransactional(replacement,{nextEventsComplete:true});
+    const [replaced] = await reload();
+    assert.equal(cloud.documents.has('matchEvents/'+original.eventId),false);
+    assert.equal(replaced.log.find(event=>event.eventId==='replacement-goal').goalkeeperPlayerId,null);
+    await checkInvalid();
+  });
+  await test('goalkeeper attribution follows live changes and undo preserves the transition', () => {
+    const h = matchHarness();
+    h.sandbox.Date = class extends Date { static now(){ return 1700000000000; } };
+    h.run(`startMatch();
+      recordAdvAction('tirCadreAdv',4);
+      movePlayer(ROSTER[2],'Banc','GB');
+      recordAdvAction('tirNonCadreAdv',4);
+      recordAdvAction('butAdv',4);`);
+    const log = h.state().log;
+    assert.deepEqual(log.map(r => r.goalkeeperPlayerId), [
+      'fixture-player-0','fixture-player-0','fixture-player-2','fixture-player-2','fixture-player-2'
+    ]);
+    assert.deepEqual(log.map(r => r.eventOrder), [1,2,3,4,5]);
+    h.run('undo();undo();undo()');
+    assert.deepEqual(h.state().log.map(r => r.matchEventType), ['goalkeeper-start','goalkeeper-change']);
+    assert.equal(h.state().lineup.GB, 'TEST CLEO');
+    assert.equal(h.state().opp.tirCadreAdv, 0);
+    h.run("movePlayer(ROSTER[2],'GB','Banc');recordAdvAction('tirCadreAdv',4)");
+    assert.equal(h.state().log.at(-1).goalkeeperPlayerId, null);
+    assert.equal(h.run('snapshotCurrentMatch().log.at(-1).goalkeeperPlayerId'), null);
+  });
   await test('five-a-side formations, bench and local reload', () => {
     const h = matchHarness();
     const {SYSTEMS, POSITIONS} = h.sandbox.CoachPulseCoachStatsConfig;

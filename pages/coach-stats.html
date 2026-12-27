@@ -387,11 +387,11 @@ function updateSetup(){syncStateTeam(document.getElementById('team').value||'');
 function updateFormat(){state.format=document.getElementById('format').value;state.system=SYSTEMS[state.format][0];state.tacticalPositions={};buildSystem();autoLineup(false);save();renderAll()}
 function updateDuration(){state.duration=+document.getElementById('duration').value;if(!state.elapsed)state.elapsed=0;save();renderAll()}
 function updateSystem(){state.system=document.getElementById('system').value;state.tacticalPositions={};autoLineup(false);save();renderAll()}
-function quickSystemChange(newSystem){if(!newSystem||newSystem===state.system)return;const oldSystem=state.system;const oldPos=(POSITIONS[oldSystem]||[]).map(p=>p[0]);const currentOnField=Object.values(state.lineup||{}).filter(Boolean);const currentBench=(state.bench||[]).filter(Boolean);const ordered=[...currentOnField,...currentBench,...(state.called||[])].filter((n,i,a)=>n&&a.indexOf(n)===i);state.system=newSystem;state.tacticalPositions={};const newPos=POSITIONS[state.system]||[];state.lineup={};newPos.forEach((p,i)=>{state.lineup[p[0]]=ordered[i]||''});state.bench=ordered.slice(newPos.length);state.selected=null;state.log=state.log||[];state.log.push({t:fmt(state.elapsed||0),player:'Match',action:'Changement système '+oldSystem+' → '+newSystem,ts:Date.now(),system:true});buildSystem();save();renderAll()}
+function quickSystemChange(newSystem){const before=goalkeeperIdentity();if(!newSystem||newSystem===state.system)return;const oldSystem=state.system;const oldPos=(POSITIONS[oldSystem]||[]).map(p=>p[0]);const currentOnField=Object.values(state.lineup||{}).filter(Boolean);const currentBench=(state.bench||[]).filter(Boolean);const ordered=[...currentOnField,...currentBench,...(state.called||[])].filter((n,i,a)=>n&&a.indexOf(n)===i);state.system=newSystem;state.tacticalPositions={};const newPos=POSITIONS[state.system]||[];state.lineup={};newPos.forEach((p,i)=>{state.lineup[p[0]]=ordered[i]||''});state.bench=ordered.slice(newPos.length);state.selected=null;state.log=state.log||[];state.log.push({t:fmt(state.elapsed||0),player:'Match',action:'Changement système '+oldSystem+' → '+newSystem,ts:Date.now(),system:true});buildSystem();trackGoalkeeperChange(before);save();renderAll()}
 function toggleCalled(name){const i=state.called.indexOf(name);if(i>=0)state.called.splice(i,1);else state.called.push(name);autoLineup(false);save();renderAll()}
 function selectAllPlayers(){state.called=[...ROSTER];autoLineup(false);save();renderAll()}
-function clearCalled(){state.called=[];state.lineup={};state.bench=[];save();renderAll()}
-function autoLineup(doRender=true){const pos=POSITIONS[state.system]||[];state.lineup={};pos.forEach((p,i)=>state.lineup[p[0]]=state.called[i]||'');state.bench=state.called.slice(pos.length);if(doRender){save();renderAll()}}
+function clearCalled(){const before=goalkeeperIdentity();state.called=[];state.lineup={};state.bench=[];trackGoalkeeperChange(before);save();renderAll()}
+function autoLineup(doRender=true){const before=goalkeeperIdentity();const pos=POSITIONS[state.system]||[];state.lineup={};pos.forEach((p,i)=>state.lineup[p[0]]=state.called[i]||'');state.bench=state.called.slice(pos.length);trackGoalkeeperChange(before);if(doRender){save();renderAll()}}
 function renderAll(){ensure();renderPrep();renderLive();renderPitch();renderBilan();renderIndividual();renderTournamentPanel();renderHeatmaps&&renderHeatmaps()}
 function renderPrep(){ensureMatchTypeField();buildTeamSelect();setVal('team',state.teamId||'');setVal('opponent',state.opponent);setVal('format',state.format);setVal('system',state.system);setVal('matchType',state.matchType);const list=filteredPlayers();const count=document.getElementById('playerCount');if(count)count.textContent=`${list.length} affichée${list.length>1?'s':''} · ${state.called.length} convoquée${state.called.length>1?'s':''}`;document.getElementById('playerPicker').innerHTML=list.map(p=>`<div class="playerChip ${state.called.includes(p.name)?'active':''}" onclick="toggleCalled('${esc(p.name)}')">${avatarHTML(p.name)}<div class="pInfo"><span class="pName">${p.name}</span><span class="pMeta">${metaLine(p.name)||'Infos non renseignées'}</span></div><b>${state.called.includes(p.name)?'✓':'+'}</b></div>`).join('');document.getElementById('prepSummary').innerHTML=[['Équipe',state.team||'Non sélectionnée'],['teamId',state.teamId||'—'],['Adversaire',state.opponent],['Type',matchTypeLabel(state.matchType)],['Format','Foot à '+state.format],['Système',state.system],['Convoquées',state.called.length]].map(x=>`<div class="summaryItem"><small>${x[0]}</small><b>${x[1]}</b></div>`).join('')}
 function renderLive(){const teamName=state.team||'ASSE';document.getElementById('liveMatchName').textContent=`${teamName} vs ${state.opponent} · Foot à ${state.format} · ${state.system} · chrono live`;document.getElementById('teamLabel').textContent=teamName;const timer=document.getElementById('timer');timer.textContent=fmt(state.elapsed||0);timer.className='timer '+(state.running?'running':state.matchEnded?'ended':state.phase==='mi-temps'?'halftime':'');document.getElementById('scoreUs').value=state.scoreUs;document.getElementById('scoreThem').value=state.scoreThem;const phaseText=state.matchEnded?'Match terminé':state.phase==='mi-temps'?'Mi-temps':state.running?(state.phase==='2e période'?'2e période en cours':'1ère période en cours'):'Match non démarré';const badge=document.getElementById('phaseBadge');if(badge)badge.textContent=phaseText;let sel=state.selected;document.getElementById('selectedName').textContent=sel||'Aucune joueuse';document.getElementById('selectedInfo').textContent=sel?`${findPos(sel)||'Banc'} · ${fmt(state.players[sel]?.seconds||0)}`:'Sélectionne une joueuse sur le terrain · changement uniquement par glisser-déposer';renderDomination();const mini=document.getElementById('liveMiniKpis');if(mini)mini.innerHTML=[['Score',`${state.scoreUs}-${state.scoreThem}`],['Tirs',sum('tirCadre')+sum('tirNonCadre')],['Progress.',sum('progression')],['Récup.',sum('recup')]].map(x=>`<div class="liveMiniKpi"><b>${x[1]}</b>${x[0]}</div>`).join('');document.getElementById('liveLog').innerHTML=logHTML(state.log.slice().reverse().slice(0,14));buildSystem();const qb=document.getElementById('systemQuickButtons');if(qb)qb.innerHTML='';renderPlayerPanel()}
@@ -424,11 +424,12 @@ function changePlayerPosition(name,newPos){
  if(!name||!newPos||!canonicalMatchPositions().includes(newPos))return false;
  const oldPos=findPos(name);if(!oldPos||oldPos==='Banc'||oldPos===newPos)return false;
  const targetName=state.lineup[newPos]||'';
+ const before=goalkeeperIdentity();
  const oldPoint=currentTacticalPlacement(oldPos),targetPoint=targetName?currentTacticalPlacement(newPos):null;
  if(targetName){state.lineup[oldPos]=targetName;state.tacticalPositions[oldPos]={x:targetPoint.x/100,y:targetPoint.y/100}}
  else {delete state.lineup[oldPos];delete state.tacticalPositions[oldPos]}
  state.lineup[newPos]=name;state.tacticalPositions[newPos]={x:oldPoint.x/100,y:oldPoint.y/100};state.selected=name;
- save();renderAll();setTimeout(()=>openPlayerPanel(name),0);return true;
+ trackGoalkeeperChange(before);save();renderAll();setTimeout(()=>openPlayerPanel(name),0);return true;
 }
 function positionGroup(pos){if(pos==='GB')return'GB';if(pos.startsWith('D'))return'DEF';if(pos.startsWith('M'))return'MIL';return'ATT'}
 function showPositionMenu(){
@@ -517,6 +518,7 @@ function addSlot(pos,name,x,y,bench){
 }
 function movePlayer(name,from,to,targetName=''){
  if(!name) return;
+ const before=goalkeeperIdentity();
  // Correction V2.4.2 : permet aussi l'échange direct titulaire ↔ remplaçante.
  // Avant, déposer une titulaire sur une remplaçante envoyait seulement la titulaire au banc.
  if(to==='Banc'){
@@ -550,6 +552,7 @@ function movePlayer(name,from,to,targetName=''){
    }
  }
  state.selected=name;
+ trackGoalkeeperChange(before);
  save();renderAll();
 }
 function contextActionAnchor(){const panel=document.getElementById('playerActionPanel');if(panel?.classList.contains('advOnly'))return document.getElementById('opponentActionTrigger');return [...document.querySelectorAll('#pitch .slot,#matchBench .slot')].find(slot=>slot.dataset.name===state.selected)||null}
@@ -589,8 +592,20 @@ function closePlayerPanel(){const panel=document.getElementById('playerActionPan
 function renderPlayerPanel(){const panel=document.getElementById('playerActionPanel');if(!panel)return;const name=state.selected;const n=document.getElementById('panelPlayerName');const info=document.getElementById('panelPlayerInfo');if(panel.classList.contains('advOnly'))return;if(!name){panel.classList.remove('show');return}panel.classList.remove('advOnly');const p=state.players[name]||blank();if(n)n.textContent=short(name).replace(/<br\s*\/?>/gi,' ');if(info)info.textContent=`${findPos(name)||mainPosition(p)||'Banc'} · ${fmt(p.seconds||0)} · ${positionsText(p)} · ⚽ ${p.but||0} · 🎯 ${p.passe||0} · 🥅 ${(p.tirCadre||0)+(p.tirNonCadre||0)} · 📍 ${p.recup||0}`;}
 
 function tick(){if(!state.running)return;state.elapsed=(state.elapsed||0)+1;Object.entries(state.lineup).forEach(([pos,n])=>{if(n&&state.players[n]){state.players[n].seconds++;addPositionSecond(n,pos)}});save();renderLive();if(!document.body.classList.contains('dragging-player')&&!document.body.classList.contains('lineup-touching')&&!document.body.classList.contains('zone-picking')){renderPitch();}}
-function addMatchEvent(action){const event={t:fmt(state.elapsed||0),player:'Match',teamId:state.teamId||'',action,ts:Date.now(),system:true};event.eventId=stableMatchEventId(state.matchId,event,state.log.length);state.log.push(event)}
-function startMatch(){if(state.matchEnded){CoachStatsNotify.warn('Le match est terminé. Remets le chrono à 0 pour commencer un nouveau match.');return}if(state.running)return;if(!state.phase||state.phase==='not_started'){state.phase='1ère période';addMatchEvent('Début du match')}state.running=true;save();renderAll()}
+function goalkeeperIdentity(){const name=state.lineup?.GB;return {name,id:name?matchPlayerSnapshot(name).playerId||null:null}}
+function orderedMatchEvent(event){
+ const eventOrder=1+state.log.reduce((max,row)=>Math.max(max,Number(row.eventOrder)||0),0);
+ event.eventId=stableMatchEventId(state.matchId,event,eventOrder);
+ return {...event,matchId:state.matchId,eventOrder};
+}
+function trackGoalkeeperChange(before){
+ const after=goalkeeperIdentity();
+ if(state.matchEnded||!state.log.some(row=>row.matchEventType==='goalkeeper-start'))return;
+ if(before.id===after.id&&(before.id||before.name===after.name))return;
+ addMatchEvent('Changement de gardienne',{matchEventType:'goalkeeper-change',previousGoalkeeperPlayerId:before.id,goalkeeperPlayerId:after.id});
+}
+function addMatchEvent(action,details={}){state.log.push(orderedMatchEvent({t:fmt(state.elapsed||0),player:'Match',teamId:state.teamId||'',action,ts:Date.now(),system:true,...details}))}
+function startMatch(){if(state.matchEnded){CoachStatsNotify.warn('Le match est terminé. Remets le chrono à 0 pour commencer un nouveau match.');return}if(state.running)return;if(!state.phase||state.phase==='not_started'){state.phase='1ère période';addMatchEvent('Début du match',{matchEventType:'goalkeeper-start',goalkeeperPlayerId:goalkeeperIdentity().id})}state.running=true;save();renderAll()}
 function halfTime(){if(state.matchEnded)return;if(state.phase==='mi-temps')return;state.running=false;state.phase='mi-temps';addMatchEvent('Mi-temps');save();renderAll()}
 function resumeMatch(){if(state.matchEnded)return;if(state.running)return;state.phase='2e période';state.running=true;addMatchEvent('Reprise');save();renderAll()}
 function finishMatch(){if(state.matchEnded)return;state.running=false;state.matchEnded=true;state.phase='terminé';addMatchEvent('Fin du match');save();renderAll()}
@@ -672,9 +687,9 @@ function ensureOppZones(k){
 }
 
 function recordPlayerAction(player,k,z){if(!player||!state.players[player])return;ensurePlayerZones(player);state.players[player][k]=(state.players[player][k]||0)+1;if(z!==null&&z!==undefined)state.players[player].zones[k][z]=(state.players[player].zones[k][z]||0)+1;if(k==='but'){state.scoreUs++;flash('scoreUs')}pushLog(player,label(k)+(z?(' zone '+z):''),k,z);save();renderAll();showUndo()}
-function recordAdvAction(k,z){if(!state.opp)state.opp={};ensureOppZones(k);state.opp[k]=(state.opp[k]||0)+1;if(k==='butAdv'){state.scoreThem++;flash('scoreThem')}if(z!==null&&z!==undefined)state.opp.zones[k][z]=(state.opp.zones[k][z]||0)+1;pushLog('Adversaire',label(k)+(z?(' zone '+z):''),k,z);save();renderAll();showUndo()}
-function pushLog(player,action,key=null,zone=null){const snap=(player&&player!=='Match'&&player!=='Adversaire'&&player!=='Possession')?matchPlayerSnapshot(player):{};const event={t:fmt(state.elapsed||0),player,playerId:snap.playerId||'',teamId:state.teamId||snap.teamId||'',playerSnapshot:snap,action,key,zone,ts:Date.now()};event.eventId=stableMatchEventId(state.matchId,event,state.log.length);state.log.push(event)}
-function undo(){const last=state.log.pop();if(!last)return;if(last.system){save();renderAll();return}if(last.player==='Adversaire'){const key=last.key||keyFromAdvLabel(last.action);if(key){state.opp[key]=Math.max(0,(state.opp[key]||0)-1);if(last.zone&&state.opp.zones?.[key])state.opp.zones[key][last.zone]=Math.max(0,(state.opp.zones[key][last.zone]||0)-1);if(key==='butAdv')state.scoreThem=Math.max(0,state.scoreThem-1)}}else{const p=state.players[last.player];const key=last.key||keyFromLabel(last.action);if(p&&key){p[key]=Math.max(0,(p[key]||0)-1);if(last.zone&&p.zones?.[key])p.zones[key][last.zone]=Math.max(0,(p.zones[key][last.zone]||0)-1);if(key==='but')state.scoreUs=Math.max(0,state.scoreUs-1)}}save();renderAll()}
+function recordAdvAction(k,z){if(!state.opp)state.opp={};ensureOppZones(k);state.opp[k]=(state.opp[k]||0)+1;if(k==='butAdv'){state.scoreThem++;flash('scoreThem')}if(z!==null&&z!==undefined)state.opp.zones[k][z]=(state.opp.zones[k][z]||0)+1;pushLog('Adversaire',label(k)+(z?(' zone '+z):''),k,z,['tirCadreAdv','tirNonCadreAdv','butAdv'].includes(k)?{goalkeeperPlayerId:goalkeeperIdentity().id}:{});save();renderAll();showUndo()}
+function pushLog(player,action,key=null,zone=null,details={}){const snap=(player&&player!=='Match'&&player!=='Adversaire'&&player!=='Possession')?matchPlayerSnapshot(player):{};const event={t:fmt(state.elapsed||0),player,playerId:snap.playerId||'',teamId:state.teamId||snap.teamId||'',playerSnapshot:snap,action,key,zone,ts:Date.now(),...details};state.log.push(orderedMatchEvent(event))}
+function undo(){let i=state.log.length-1;while(i>=0&&state.log[i].matchEventType==='goalkeeper-change')i--;const last=i>=0?state.log.splice(i,1)[0]:null;if(!last)return;if(last.system){save();renderAll();return}if(last.player==='Adversaire'){const key=last.key||keyFromAdvLabel(last.action);if(key){state.opp[key]=Math.max(0,(state.opp[key]||0)-1);if(last.zone&&state.opp.zones?.[key])state.opp.zones[key][last.zone]=Math.max(0,(state.opp.zones[key][last.zone]||0)-1);if(key==='butAdv')state.scoreThem=Math.max(0,state.scoreThem-1)}}else{const p=state.players[last.player];const key=last.key||keyFromLabel(last.action);if(p&&key){p[key]=Math.max(0,(p[key]||0)-1);if(last.zone&&p.zones?.[key])p.zones[key][last.zone]=Math.max(0,(p.zones[key][last.zone]||0)-1);if(key==='but')state.scoreUs=Math.max(0,state.scoreUs-1)}}save();renderAll()}
 function showUndo(){const u=document.getElementById('undoFloat');u.classList.add('show');clearTimeout(window.undoT);window.undoT=setTimeout(()=>u.classList.remove('show'),5000)}
 function clearStatValuesKeepTime(){
  const currentPlayers={...state.players};
